@@ -7,7 +7,7 @@ import torch.nn as nn
 import numpy as np
 import wandb
 
-from t5_utils import initialize_model, initialize_optimizer_and_scheduler, save_model, load_model_from_checkpoint, setup_wandb
+from t5_utils import initialize_model, initialize_optimizer_and_scheduler, save_model, load_model_from_checkpoint, setup_wandb, finish_wandb
 from transformers import GenerationConfig
 from load_data import load_t5_data
 from utils import compute_metrics, save_queries_and_records
@@ -23,7 +23,7 @@ def get_args():
 
     # Model hyperparameters
     parser.add_argument('--finetune', action='store_true', help="Whether to finetune T5 or not")
-    
+
     # Training hyperparameters
     parser.add_argument('--optimizer_type', type=str, default="AdamW", choices=["AdamW"],
                         help="What optimizer to use")
@@ -58,13 +58,14 @@ def train(args, model, train_loader, dev_loader, optimizer, scheduler):
     model_type = 'ft' if args.finetune else 'scr'
     checkpoint_dir = os.path.join('checkpoints', f'{model_type}_experiments', args.experiment_name)
     gt_sql_path = os.path.join(f'data/dev.sql')
-    gt_record_path = os.path.join(f'records/dev_gt_records.pkl')
-    model_sql_path = os.path.join(f'results/t5_{model_type}_{experiment_name}_dev.sql')
-    model_record_path = os.path.join(f'records/t5_{model_type}_{experiment_name}_dev.pkl')
+    gt_record_path = os.path.join(f'records/ground_truth_dev.pkl')
+    model_sql_path = os.path.join(f'results/t5_{model_type}_{args.experiment_name}_dev.sql')
+    model_record_path = os.path.join(f'records/t5_{model_type}_{args.experiment_name}_dev.pkl')
     for epoch in range(args.max_n_epochs):
         tr_loss = train_epoch(args, model, train_loader, optimizer, scheduler)
         print(f"Epoch {epoch}: Average train loss was {tr_loss}")
 
+        print("Evaluating on dev set...")
         eval_loss, record_f1, record_em, sql_em, error_rate = eval_epoch(args, model, dev_loader,
                                                                          gt_sql_path, model_sql_path,
                                                                          gt_record_path, model_record_path)
@@ -114,7 +115,9 @@ def train_epoch(args, model, train_loader, optimizer, scheduler):
             decoder_input_ids=decoder_input,
         )['logits']
 
+        # Distinguish non-padding tokens. It's a mask.
         non_pad = decoder_targets != PAD_IDX
+        # Compute loss only on non-padding tokens
         loss = criterion(logits[non_pad], decoder_targets[non_pad])
         loss.backward()
         optimizer.step()
@@ -122,13 +125,14 @@ def train_epoch(args, model, train_loader, optimizer, scheduler):
             scheduler.step()
 
         with torch.no_grad():
-            num_tokens = torch.sum(non_pad).item()
-            total_loss += loss.item() * num_tokens
-            total_tokens += num_tokens
+            num_real_tokens = torch.sum(non_pad).item()
+            total_loss += loss.item() * num_real_tokens
+            total_tokens += num_real_tokens
 
     return total_loss / total_tokens
-        
-def eval_epoch(args, model, dev_loader, gt_sql_pth, model_sql_path, gt_record_path, model_record_path):
+
+# Evaluation loop for validation/dev set
+def eval_epoch(args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_path, model_record_path):
     '''
     You must implement the evaluation loop to be using during training. We recommend keeping track
     of the model loss on the SQL queries, the metrics compute_metrics returns (save_queries_and_records should be helpful)
@@ -138,16 +142,108 @@ def eval_epoch(args, model, dev_loader, gt_sql_pth, model_sql_path, gt_record_pa
     should both provide good results. If you find that this component of evaluation takes too long with your compute,
     we found the cross-entropy loss (in the evaluation set) to be well (albeit imperfectly) correlated with F1 performance.
     '''
-    # TODO
     model.eval()
-    return 0, 0, 0, 0, 0
-        
+    total_loss = 0
+    total_tokens = 0
+    criterion = nn.CrossEntropyLoss()
+
+    generated_queries = []
+
+    with torch.no_grad():
+        for encoder_input, encoder_mask, decoder_input, decoder_targets, _ in tqdm(dev_loader):
+            encoder_input = encoder_input.to(DEVICE)
+            encoder_mask = encoder_mask.to(DEVICE)
+            decoder_input = decoder_input.to(DEVICE)
+            decoder_targets = decoder_targets.to(DEVICE)
+
+            # Compute loss
+            logits = model(
+                input_ids=encoder_input,
+                attention_mask=encoder_mask,
+                decoder_input_ids=decoder_input,
+            )['logits']
+
+            non_pad = decoder_targets != PAD_IDX
+            loss = criterion(logits[non_pad], decoder_targets[non_pad])
+
+            num_tokens = torch.sum(non_pad).item()
+            total_loss += loss.item() * num_tokens
+            total_tokens += num_tokens
+
+            # Generate SQL queries using the model
+            # Use greedy decoding for speed during training evaluation
+            # For better results, use num_beams=4-8, but it's slower
+            generated = model.generate(
+                input_ids=encoder_input,
+                attention_mask=encoder_mask,
+                max_length=512,
+                num_beams=1,              # Greedy: fastest (1x), moderate quality
+                # num_beams=4,            # Beam: slower (4x), better quality
+                early_stopping=True,
+                do_sample=False,        # No sampling: deterministic
+                # Additional parameters for better generation (optional):
+                # length_penalty=1.0,     # Control length preference
+                # no_repeat_ngram_size=3, # Prevent "WHERE WHERE WHERE"
+                # repetition_penalty=1.2, # Discourage repetition
+            )
+
+            # Decode generated tokens to SQL strings
+            for gen_ids in generated:
+                decoded_query = dev_loader.dataset.tokenizer.decode(gen_ids, skip_special_tokens=True)
+                generated_queries.append(decoded_query)
+
+    # Save generated queries and compute records
+    save_queries_and_records(generated_queries, model_sql_path, model_record_path)
+
+    # Compute metrics
+    sql_em, record_em, record_f1, error_msgs = compute_metrics(
+        gt_sql_path, model_sql_path, gt_record_path, model_record_path
+    )
+
+    # Calculate error rate (proportion of queries that led to SQL errors)
+    error_count = sum(1 for msg in error_msgs if msg != "")
+    error_rate = error_count / len(error_msgs) if len(error_msgs) > 0 else 0
+
+    avg_loss = total_loss / total_tokens if total_tokens > 0 else 0
+
+    return avg_loss, record_f1, record_em, sql_em, error_rate
+
 def test_inference(args, model, test_loader, model_sql_path, model_record_path):
     '''
     You must implement inference to compute your model's generated SQL queries and its associated 
     database records. Implementation should be very similar to eval_epoch.
     '''
-    pass
+    model.eval()
+    generated_queries = []
+
+    with torch.no_grad():
+        for encoder_input, encoder_mask, initial_decoder_inputs in tqdm(test_loader):
+            encoder_input = encoder_input.to(DEVICE)
+            encoder_mask = encoder_mask.to(DEVICE)
+
+            # Generate SQL queries using the model
+            # For test inference, use beam search for better quality
+            generated = model.generate(
+                input_ids=encoder_input,
+                attention_mask=encoder_mask,
+                max_length=512,
+                num_beams=5,              # Beam search: better quality for final results
+                early_stopping=True,
+                length_penalty=1.0,       # Neutral length penalty
+                no_repeat_ngram_size=3,   # Prevent repetitive patterns
+                repetition_penalty=1.2,   # Discourage token repetition
+            )
+
+            # Decode generated tokens to SQL strings
+            for gen_ids in generated:
+                decoded_query = test_loader.dataset.tokenizer.decode(gen_ids, skip_special_tokens=True)
+                generated_queries.append(decoded_query)
+
+    # Save generated queries and compute records
+    save_queries_and_records(generated_queries, model_sql_path, model_record_path)
+    print(f"Test inference complete. Results saved to {model_sql_path} and {model_record_path}")
+
+############# Task 1 & Task 2 #############
 
 def main():
     # Get key arguments
@@ -161,30 +257,36 @@ def main():
     model = initialize_model(args)
     optimizer, scheduler = initialize_optimizer_and_scheduler(args, model, len(train_loader))
 
-    # Train 
+    # Train
+    print("Starting training...")
     train(args, model, train_loader, dev_loader, optimizer, scheduler)
 
     # Evaluate
+    print("Starting evaluation on trained model with dev set...")
     model = load_model_from_checkpoint(args, best=True)
     model.eval()
-    
+
     # Dev set
     experiment_name = args.experiment_name
     model_type = 'ft' if args.finetune else 'scr'
     gt_sql_path = os.path.join(f'data/dev.sql')
-    gt_record_path = os.path.join(f'records/dev_gt_records.pkl')
+    gt_record_path = os.path.join(f'records/ground_truth_dev.pkl')
     model_sql_path = os.path.join(f'results/t5_{model_type}_{experiment_name}_dev.sql')
     model_record_path = os.path.join(f'records/t5_{model_type}_{experiment_name}_dev.pkl')
     dev_loss, dev_record_em, dev_record_f1, dev_sql_em, dev_error_rate = eval_epoch(args, model, dev_loader,
                                                                                     gt_sql_path, model_sql_path,
                                                                                     gt_record_path, model_record_path)
-    print("Dev set results: Loss: {dev_loss}, Record F1: {dev_record_f1}, Record EM: {dev_record_em}, SQL EM: {dev_sql_em}")
+    print(f"Dev set results: Loss: {dev_loss}, Record F1: {dev_record_f1}, Record EM: {dev_record_em}, SQL EM: {dev_sql_em}")
     print(f"Dev set results: {dev_error_rate*100:.2f}% of the generated outputs led to SQL errors")
 
     # Test set
     model_sql_path = os.path.join(f'results/t5_{model_type}_{experiment_name}_test.sql')
     model_record_path = os.path.join(f'records/t5_{model_type}_{experiment_name}_test.pkl')
     test_inference(args, model, test_loader, model_sql_path, model_record_path)
+
+    # Finish W&B run
+    if args.use_wandb:
+        finish_wandb()
 
 if __name__ == "__main__":
     main()
