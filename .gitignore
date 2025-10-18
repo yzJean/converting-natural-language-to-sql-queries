@@ -1,2 +1,7 @@
 __pycache__/*
 .DS_Store
+records/
+results/
+*/latex-build/*
+a3-report/latex-build/*
+checkpoints/
