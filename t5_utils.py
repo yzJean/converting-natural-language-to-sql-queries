@@ -1,4 +1,5 @@
 import os
+import re
 
 import torch
 
@@ -8,6 +9,58 @@ from transformers.pytorch_utils import ALL_LAYERNORM_LAYERS
 import wandb
 
 DEVICE = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+
+
+def clean_generated_sql(sql_query):
+    """
+    Clean and fix common issues in T5-generated SQL queries.
+
+    This primarily handles:
+    - Extra whitespace normalization
+    - Redundant conditions like "1 = 1"
+    - Spacing around operators
+    - Comma spacing in FROM clauses
+
+    Note: We do NOT add SQL keywords as special tokens because they cause
+    substring matching issues (e.g., "airport" contains "OR", "DISTINCT" contains "IN").
+
+    Args:
+        sql_query (str): Raw SQL query from T5 model
+
+    Returns:
+        str: Cleaned SQL query
+    """
+    sql = sql_query.strip()
+
+    # Normalize whitespace (remove extra spaces)
+    sql = ' '.join(sql.split())
+
+    # Fix obvious syntax errors:
+    # 1. Remove redundant "1 = 1" conditions (these add no information)
+    sql = re.sub(r'\s+AND\s+1\s*=\s*1\s*', ' ', sql, flags=re.IGNORECASE)
+    sql = re.sub(r'\s+OR\s+1\s*=\s*1\s*', ' ', sql, flags=re.IGNORECASE)
+    sql = re.sub(r'\(\s*1\s*=\s*1\s*\)', '', sql)
+
+    # 2. Fix spacing around operators
+    sql = re.sub(r'\s*(<|>|=|!)\s*(=)\s*', r' \1\2 ', sql)  # Fix <= >= != ==
+    sql = re.sub(r'\s+(<|>)\s+', r' \1 ', sql)  # Fix < >
+
+    # 3. Remove duplicate consecutive AND/OR
+    sql = re.sub(r'\s+AND\s+AND\s+', ' AND ', sql, flags=re.IGNORECASE)
+    sql = re.sub(r'\s+OR\s+OR\s+', ' OR ', sql, flags=re.IGNORECASE)
+
+    # 4. Fix comma spacing in FROM clause
+    sql = re.sub(r',\s*', ', ', sql)  # Ensure one space after comma
+
+    # 5. Normalize whitespace again after all replacements
+    sql = ' '.join(sql.split())
+    # Balance parentheses
+    open_count = sql.count('(')
+    close_count = sql.count(')')
+    if open_count > close_count:
+        sql += ')' * (open_count - close_count)
+
+    return sql
 
 def setup_wandb(args):
     """
@@ -69,12 +122,17 @@ def finish_wandb():
     wandb.finish()
     print("✓ W&B run finished and data saved")
 
-def initialize_model(args):
+def initialize_model(args, vocab_size=None):
     '''
     Helper function to initialize the model. You should be either finetuning
     the pretrained model associated with the 'google-t5/t5-small' checkpoint
     or training a T5 model initialized with the 'google-t5/t5-small' config
     from scratch.
+
+    Args:
+        args: Argument namespace containing experiment configuration
+        vocab_size: Size of the tokenizer vocabulary (including any added tokens).
+                   If None, uses the default T5 vocabulary size.
     '''
     if args.finetune:
         # Load pretrained T5-small model for finetuning
@@ -85,6 +143,14 @@ def initialize_model(args):
         config = T5Config.from_pretrained('google-t5/t5-small')
         model = T5ForConditionalGeneration(config)
         print("Initialized T5-small model from scratch")
+
+    # Resize model embeddings to account for new SQL tokens
+    # This is critical when we add new tokens to the tokenizer
+    if vocab_size is not None:
+        original_vocab_size = model.config.vocab_size
+        if vocab_size > original_vocab_size:
+            model.resize_token_embeddings(vocab_size)
+            print(f"Resized model embeddings from {original_vocab_size} to {vocab_size} to accommodate SQL tokens")
 
     model = model.to(DEVICE)
     return model
@@ -111,9 +177,9 @@ def save_model(checkpoint_dir, model, best):
 
     print(f"Model saved to {save_path}")
 
-def load_model_from_checkpoint(args, best):
+def load_model_from_checkpoint(args, best, vocab_size=None):
     # Load model from a checkpoint
-    model = initialize_model(args)
+    model = initialize_model(args, vocab_size)
 
     model_type = 'ft' if args.finetune else 'scr'
     checkpoint_dir = os.path.join('checkpoints', f'{model_type}_experiments', args.experiment_name)

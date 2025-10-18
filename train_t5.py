@@ -7,7 +7,7 @@ import torch.nn as nn
 import numpy as np
 import wandb
 
-from t5_utils import initialize_model, initialize_optimizer_and_scheduler, save_model, load_model_from_checkpoint, setup_wandb, finish_wandb
+from t5_utils import initialize_model, initialize_optimizer_and_scheduler, save_model, load_model_from_checkpoint, setup_wandb, finish_wandb, clean_generated_sql
 from transformers import GenerationConfig
 from load_data import load_t5_data
 from utils import compute_metrics, save_queries_and_records
@@ -27,8 +27,10 @@ def get_args():
     # Training hyperparameters
     parser.add_argument('--optimizer_type', type=str, default="AdamW", choices=["AdamW"],
                         help="What optimizer to use")
-    parser.add_argument('--learning_rate', type=float, default=1e-1)
-    parser.add_argument('--weight_decay', type=float, default=0)
+    parser.add_argument('--learning_rate', type=float, default=5e-5)
+    parser.add_argument('--weight_decay', type=float, default=0.01)  # Added weight decay for regularization
+    parser.add_argument('--max_grad_norm', type=float, default=1.0,
+                        help="Maximum gradient norm for gradient clipping (prevents exploding gradients)")
 
     parser.add_argument('--scheduler_type', type=str, default="cosine", choices=["none", "cosine", "linear"],
                         help="Whether to use a LR scheduler and what type to use if so")
@@ -66,9 +68,7 @@ def train(args, model, train_loader, dev_loader, optimizer, scheduler):
         print(f"Epoch {epoch}: Average train loss was {tr_loss}")
 
         print("Evaluating on dev set...")
-        eval_loss, record_f1, record_em, sql_em, error_rate = eval_epoch(args, model, dev_loader,
-                                                                         gt_sql_path, model_sql_path,
-                                                                         gt_record_path, model_record_path)
+        eval_loss, record_f1, record_em, sql_em, error_rate = eval_epoch(args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_path, model_record_path)
         print(f"Epoch {epoch}: Dev loss: {eval_loss}, Record F1: {record_f1}, Record EM: {record_em}, SQL EM: {sql_em}")
         print(f"Epoch {epoch}: {error_rate*100:.2f}% of the generated outputs led to SQL errors")
 
@@ -94,12 +94,15 @@ def train(args, model, train_loader, dev_loader, optimizer, scheduler):
             save_model(checkpoint_dir, model, best=True)
 
         if epochs_since_improvement >= args.patience_epochs:
+            print("Early stopping triggered.")
             break
 
 def train_epoch(args, model, train_loader, optimizer, scheduler):
     model.train()
     total_loss = 0
     total_tokens = 0
+    total_grad_norm = 0
+    num_batches = 0
     criterion = nn.CrossEntropyLoss()
 
     for encoder_input, encoder_mask, decoder_input, decoder_targets, _ in tqdm(train_loader):
@@ -120,6 +123,11 @@ def train_epoch(args, model, train_loader, optimizer, scheduler):
         # Compute loss only on non-padding tokens
         loss = criterion(logits[non_pad], decoder_targets[non_pad])
         loss.backward()
+
+        # Gradient clipping to prevent exploding gradients
+        # This computes the gradient norm BEFORE clipping, useful for monitoring
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+
         optimizer.step()
         if scheduler is not None: 
             scheduler.step()
@@ -128,7 +136,18 @@ def train_epoch(args, model, train_loader, optimizer, scheduler):
             num_real_tokens = torch.sum(non_pad).item()
             total_loss += loss.item() * num_real_tokens
             total_tokens += num_real_tokens
+            total_grad_norm += grad_norm.item()
+            num_batches += 1
 
+    avg_grad_norm = total_grad_norm / num_batches
+    max_grad_norm = grad_norm.item() if num_batches > 0 else 0.0
+
+    print(f"  Average gradient norm: {avg_grad_norm:.4f}")
+
+    # Warn if gradients are consistently hitting the clip threshold
+    if avg_grad_norm > args.max_grad_norm * 0.8:
+        print(f"  ⚠️  Warning: Average gradient norm ({avg_grad_norm:.4f}) is close to clip threshold ({args.max_grad_norm})")
+        print(f"     Consider: 1) Lower learning rate, 2) Increase max_grad_norm, or 3) Check for training instability")
     return total_loss / total_tokens
 
 # Evaluation loop for validation/dev set
@@ -150,11 +169,12 @@ def eval_epoch(args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_p
     generated_queries = []
 
     with torch.no_grad():
-        for encoder_input, encoder_mask, decoder_input, decoder_targets, _ in tqdm(dev_loader):
+        for encoder_input, encoder_mask, decoder_input, decoder_targets, initial_decoder_input in tqdm(dev_loader):
             encoder_input = encoder_input.to(DEVICE)
             encoder_mask = encoder_mask.to(DEVICE)
             decoder_input = decoder_input.to(DEVICE)
             decoder_targets = decoder_targets.to(DEVICE)
+            initial_decoder_input = initial_decoder_input.to(DEVICE)
 
             # Compute loss
             logits = model(
@@ -163,6 +183,7 @@ def eval_epoch(args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_p
                 decoder_input_ids=decoder_input,
             )['logits']
 
+            # Distinguish non-padding tokens. It's a mask.
             non_pad = decoder_targets != PAD_IDX
             loss = criterion(logits[non_pad], decoder_targets[non_pad])
 
@@ -170,35 +191,39 @@ def eval_epoch(args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_p
             total_loss += loss.item() * num_tokens
             total_tokens += num_tokens
 
-            # Generate SQL queries using the model
-            # Use greedy decoding for speed during training evaluation
-            # For better results, use num_beams=4-8, but it's slower
+            # Use greedy decoding during training for speed (5× faster than beam search)
+            # Greedy: num_beams =1; Beam search: num_beams > 1
             generated = model.generate(
                 input_ids=encoder_input,
                 attention_mask=encoder_mask,
                 max_length=512,
-                num_beams=1,              # Greedy: fastest (1x), moderate quality
-                # num_beams=4,            # Beam: slower (4x), better quality
-                early_stopping=True,
-                do_sample=False,        # No sampling: deterministic
-                # Additional parameters for better generation (optional):
-                # length_penalty=1.0,     # Control length preference
-                # no_repeat_ngram_size=3, # Prevent "WHERE WHERE WHERE"
-                # repetition_penalty=1.2, # Discourage repetition
+                num_beams=1,
+                decoder_start_token_id=initial_decoder_input
             )
 
-            # Decode generated tokens to SQL strings
-            for gen_ids in generated:
-                decoded_query = dev_loader.dataset.tokenizer.decode(gen_ids, skip_special_tokens=True)
-                generated_queries.append(decoded_query)
+            # Batch decode generated tokens to SQL strings (more efficient than loop)
+            decoded_queries = dev_loader.dataset.tokenizer.batch_decode(generated, skip_special_tokens=True)
+
+            # Clean the generated SQL to fix common T5 tokenization issues
+            cleaned_queries = [clean_generated_sql(query) for query in decoded_queries]
+            generated_queries.extend(cleaned_queries)
 
     # Save generated queries and compute records
     save_queries_and_records(generated_queries, model_sql_path, model_record_path)
+    print(f"Evaluation on dev complete. Results saved to {model_sql_path} and {model_record_path}")
 
-    # Compute metrics
     sql_em, record_em, record_f1, error_msgs = compute_metrics(
         gt_sql_path, model_sql_path, gt_record_path, model_record_path
     )
+
+    # Save error messages to a log file with query indices
+    base_name = os.path.splitext(os.path.basename(model_sql_path))[0]
+    error_msgs_path = os.path.join('results', f'{base_name}_log.txt')
+    with open(error_msgs_path, 'w') as f:
+        for i, msg in enumerate(error_msgs):
+            if msg:  # Only log non-empty error messages
+                f.write(f"Query {i}: {msg}\n")
+    print(f"Error messages saved to {error_msgs_path}")
 
     # Calculate error rate (proportion of queries that led to SQL errors)
     error_count = sum(1 for msg in error_msgs if msg != "")
@@ -217,27 +242,29 @@ def test_inference(args, model, test_loader, model_sql_path, model_record_path):
     generated_queries = []
 
     with torch.no_grad():
-        for encoder_input, encoder_mask, initial_decoder_inputs in tqdm(test_loader):
+        for encoder_input, encoder_mask, initial_decoder_input in tqdm(test_loader):
             encoder_input = encoder_input.to(DEVICE)
             encoder_mask = encoder_mask.to(DEVICE)
+            initial_decoder_input = initial_decoder_input.to(DEVICE)
 
             # Generate SQL queries using the model
-            # For test inference, use beam search for better quality
+            # For test inference, use beam search (num_beams > 1) for better quality
             generated = model.generate(
                 input_ids=encoder_input,
                 attention_mask=encoder_mask,
                 max_length=512,
-                num_beams=5,              # Beam search: better quality for final results
+                num_beams=5,
                 early_stopping=True,
-                length_penalty=1.0,       # Neutral length penalty
-                no_repeat_ngram_size=3,   # Prevent repetitive patterns
-                repetition_penalty=1.2,   # Discourage token repetition
+                length_penalty=1.0,
+                decoder_start_token_id=initial_decoder_input
             )
 
-            # Decode generated tokens to SQL strings
-            for gen_ids in generated:
-                decoded_query = test_loader.dataset.tokenizer.decode(gen_ids, skip_special_tokens=True)
-                generated_queries.append(decoded_query)
+            # Batch decode generated tokens to SQL strings (more efficient than loop)
+            decoded_queries = test_loader.dataset.tokenizer.batch_decode(generated, skip_special_tokens=True)
+
+            # Clean the generated SQL to fix common T5 tokenization issues
+            cleaned_queries = [clean_generated_sql(query) for query in decoded_queries]
+            generated_queries.extend(cleaned_queries)
 
     # Save generated queries and compute records
     save_queries_and_records(generated_queries, model_sql_path, model_record_path)
@@ -249,12 +276,11 @@ def main():
     # Get key arguments
     args = get_args()
     if args.use_wandb:
-        # Recommended: Using wandb (or tensorboard) for result logging can make experimentation easier
         setup_wandb(args)
 
     # Load the data and the model
-    train_loader, dev_loader, test_loader = load_t5_data(args.batch_size, args.test_batch_size)
-    model = initialize_model(args)
+    train_loader, dev_loader, test_loader, vocab_size = load_t5_data(args.batch_size, args.test_batch_size)
+    model = initialize_model(args, vocab_size)
     optimizer, scheduler = initialize_optimizer_and_scheduler(args, model, len(train_loader))
 
     # Train
@@ -263,7 +289,7 @@ def main():
 
     # Evaluate
     print("Starting evaluation on trained model with dev set...")
-    model = load_model_from_checkpoint(args, best=True)
+    model = load_model_from_checkpoint(args, best=True, vocab_size=vocab_size)
     model.eval()
 
     # Dev set
@@ -273,9 +299,7 @@ def main():
     gt_record_path = os.path.join(f'records/ground_truth_dev.pkl')
     model_sql_path = os.path.join(f'results/t5_{model_type}_{experiment_name}_dev.sql')
     model_record_path = os.path.join(f'records/t5_{model_type}_{experiment_name}_dev.pkl')
-    dev_loss, dev_record_em, dev_record_f1, dev_sql_em, dev_error_rate = eval_epoch(args, model, dev_loader,
-                                                                                    gt_sql_path, model_sql_path,
-                                                                                    gt_record_path, model_record_path)
+    dev_loss, dev_record_em, dev_record_f1, dev_sql_em, dev_error_rate = eval_epoch(args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_path, model_record_path)
     print(f"Dev set results: Loss: {dev_loss}, Record F1: {dev_record_f1}, Record EM: {dev_record_em}, SQL EM: {dev_sql_em}")
     print(f"Dev set results: {dev_error_rate*100:.2f}% of the generated outputs led to SQL errors")
 
@@ -287,6 +311,7 @@ def main():
     # Finish W&B run
     if args.use_wandb:
         finish_wandb()
+    return
 
 if __name__ == "__main__":
     main()

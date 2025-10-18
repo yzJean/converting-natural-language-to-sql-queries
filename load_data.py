@@ -33,6 +33,22 @@ class T5Dataset(Dataset):
         self.data_folder = data_folder
         self.tokenizer = T5TokenizerFast.from_pretrained('google-t5/t5-small')
 
+        # Add ONLY SQL operators as special tokens (NOT keywords!)
+        # Keywords like SELECT, FROM, WHERE, AND, OR, IN, ON cause problems
+        # because they match as substrings in regular words:
+        #   - "airport" contains "OR" -> would split incorrectly
+        #   - "DISTINCT" contains "IN" -> would split incorrectly
+        #   - "from_airport" contains "FROM" -> would split incorrectly
+        # Only add operators that won't appear as substrings in normal words
+        sql_operators = ['_<=', '_>=', '_!=', '_<>']
+
+        # Check which tokens are not already in vocabulary
+        new_tokens = [token for token in sql_operators if token not in self.tokenizer.get_vocab()]
+
+        if new_tokens:
+            num_added = self.tokenizer.add_tokens(new_tokens)
+            print(f"Added {num_added} SQL operator tokens to tokenizer")
+
         # Process the data
         self.nl_queries, self.sql_queries = self.process_data(data_folder, split, self.tokenizer)
 
@@ -49,21 +65,38 @@ class T5Dataset(Dataset):
 
         return nl_queries, sql_queries
 
-    def __len__(self): # This allows PyTorch's DataLoader to know how many iterations are needed to process the entire dataset.
-        # It should return the number of examples in the dataset split
+    # This allows PyTorch's DataLoader to know how many iterations are needed to process the entire dataset.
+    def __len__(self):
         return len(self.nl_queries)
 
     # Acts as an interface between your raw data and the PyTorch DataLoader, allowing the DataLoader to efficiently fetch and batch individual samples during training or evaluation. The DataLoader will call this method internally with different idx values to construct mini-batches for your model.
     def __getitem__(self, idx):
-        # loads and returns a sample from the dataset at the given index idx.
         nl_query = self.nl_queries[idx]
 
-        # Optional: Add task prefix to help T5 understand the task better
-        # Uncomment the line below if you want to use task prefix
-        # nl_query = "translate to SQL: " + nl_query
-
-        # Tokenize the natural language input
-        # behaves just like a standard python dictionary
+        '''
+            tokenize() 將文字分解成 subword tokens，每個 token 是 vocabulary 中的一個獨立條目，"airport" 可能被分解成 ['▁air', 'port'] 兩個 tokens，或者如果 "airport" 整個詞在 vocab 中，就是 ['▁airport'] 一個 token
+            例如：nl_query = "list all flights from boston"
+            # 內部過程（你看不到，但 tokenizer 在做）
+            tokens = ['▁list', '▁all', '▁flight', 's', '▁from', '▁boston']
+            # 查找每個 token 在 vocabulary 中的 ID
+            vocabulary = {
+                '<pad>': 0,
+                '</s>': 1,
+                '▁list': 1234,
+                '▁all': 234,
+                '▁flight': 567,
+                's': 89,
+                '▁from': 890,
+                '▁boston': 456,
+                ...
+            }
+            # 轉換結果
+            token_ids = [1234, 234, 567, 89, 890, 456]
+            encoder_inputs = {
+                'input_ids': tensor([[1234, 234, 567, 89, 890, 456]]),  # ← Token IDs
+                'attention_mask': tensor([[1, 1, 1, 1, 1, 1]])          # ← 注意力遮罩
+            }
+        '''
         encoder_inputs = self.tokenizer(
             nl_query, # single string: "list all flights from boston"
             return_tensors='pt', # return tensors as PyTorch tensors
@@ -104,8 +137,7 @@ def normal_collate_fn(batch):
     development or validation set.
 
     Inputs:
-        * batch (List[Any]): batch is a list of length batch_size, where each index contains what
-                             the dataset __getitem__ function returns.
+        * batch (List[Any]): batch is a list of length batch_size, where each index contains what the dataset __getitem__ function returns.
 
     Returns: To be compatible with the provided training loop, you should be returning
         * encoder_ids: The input ids of shape BxT to be fed into the T5 encoder.
@@ -125,16 +157,41 @@ def normal_collate_fn(batch):
     # Pad decoder inputs (these are the target SQL tokens)
     decoder_padded = pad_sequence(decoder_input_ids, batch_first=True, padding_value=PAD_IDX)
 
-    # For T5 teacher forcing:
-    # - decoder_inputs: prepend pad token (decoder start token), remove last token
-    # - decoder_targets: the original tokens (what we want to predict)
 
+    '''
+    For T5 teacher forcing:
+    decoder_inputs: [<pad>, tok1, tok2, ...]  ← Input to decoder
+    decoder_targets: [tok1, tok2, tok3, ...]  ← Target to predict
+    Example: batch_size = 3
+
+    # 3 padded samples in each batch (assume PAD_IDX = 0):
+    decoder_padded = tensor([
+        [SELECT, FROM, flights, <pad>],  # sample 1
+        [SELECT, WHERE, city, =],        # sample 2
+        [INSERT, INTO, table, <pad>]     # sample 3
+    ])  # Shape: (3, 4)
+
+    # Start tokens - each sample need a its own start token:
+    decoder_start_tokens = tensor([
+        [0],  # sample 1 的 start token
+        [0],  # sample 2 的 start token
+        [0]   # sample 3 的 start token
+    ])  # Shape: (3, 1)
+
+    # After concatnating(teacher forcing input):
+    decoder_inputs = torch.cat([decoder_start_tokens, decoder_padded[:, :-1]], dim=1)
+    # results
+    # tensor([
+    #     [0, SELECT, FROM, flights],    # sample 1
+    #     [0, SELECT, WHERE, city],      # sample 2
+    #     [0, INSERT, INTO, table]       # sample 3
+    # ])  # Shape: (3, 4)
+    '''
     batch_size = decoder_padded.shape[0]
-    # Create decoder inputs by prepending pad token (T5's decoder start token)
-    decoder_start_tokens = torch.zeros((batch_size, 1), dtype=torch.long)  # Pad token as start
+    decoder_start_tokens = torch.zeros((batch_size, 1), dtype=torch.long)
     decoder_inputs = torch.cat([decoder_start_tokens, decoder_padded[:, :-1]], dim=1)
 
-    # Targets are the original tokens (shifted by the prepended start token)
+    # Targets are the original tokens
     decoder_targets = decoder_padded
 
     # Initial decoder input is just the start token (for generation)
@@ -186,7 +243,12 @@ def load_t5_data(batch_size, test_batch_size):
     dev_loader = get_dataloader(test_batch_size, "dev")
     print("Loading T5 data: test...")
     test_loader = get_dataloader(test_batch_size, "test")
-    return train_loader, dev_loader, test_loader
+
+    # Get the vocabulary size from the tokenizer (including any added SQL tokens)
+    vocab_size = len(train_loader.dataset.tokenizer)
+    print(f"Tokenizer vocabulary size: {vocab_size}")
+
+    return train_loader, dev_loader, test_loader, vocab_size
 
 
 def load_lines(path):
@@ -196,10 +258,33 @@ def load_lines(path):
     return lines
 
 def load_prompting_data(data_folder):
-    # TODO - This is for Part 3 (prompting), not needed for Parts 1 & 2
-    train_x = []
-    train_y = []
-    dev_x = []
-    dev_y = []
-    test_x = []
+    '''
+    Load data for prompting experiments.
+
+    Args:
+        data_folder (str): Path to the folder containing the data files
+
+    Returns:
+        train_x (List[str]): Natural language queries for training (for few-shot examples)
+        train_y (List[str]): SQL queries for training (for few-shot examples)
+        dev_x (List[str]): Natural language queries for development
+        dev_y (List[str]): SQL queries for development (ground truth)
+        test_x (List[str]): Natural language queries for test
+    '''
+    # Load training data (for few-shot examples)
+    train_nl_path = os.path.join(data_folder, 'train.nl')
+    train_sql_path = os.path.join(data_folder, 'train.sql')
+    train_x = load_lines(train_nl_path)
+    train_y = load_lines(train_sql_path)
+
+    # Load development data
+    dev_nl_path = os.path.join(data_folder, 'dev.nl')
+    dev_sql_path = os.path.join(data_folder, 'dev.sql')
+    dev_x = load_lines(dev_nl_path)
+    dev_y = load_lines(dev_sql_path)
+
+    # Load test data (no SQL ground truth for test)
+    test_nl_path = os.path.join(data_folder, 'test.nl')
+    test_x = load_lines(test_nl_path)
+
     return train_x, train_y, dev_x, dev_y, test_x
