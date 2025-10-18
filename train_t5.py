@@ -275,8 +275,15 @@ def test_inference(args, model, test_loader, model_sql_path, model_record_path):
 def main():
     # Get key arguments
     args = get_args()
+
+    # Setup W&B with error handling
     if args.use_wandb:
-        setup_wandb(args)
+        try:
+            setup_wandb(args)
+        except Exception as e:
+            print(f"Warning: W&B setup failed: {e}")
+            print("Continuing without W&B...")
+            args.use_wandb = False
 
     # Load the data and the model
     train_loader, dev_loader, test_loader, vocab_size = load_t5_data(args.batch_size, args.test_batch_size)
@@ -308,9 +315,14 @@ def main():
     model_record_path = os.path.join(f'records/t5_{model_type}_{experiment_name}_test.pkl')
     test_inference(args, model, test_loader, model_sql_path, model_record_path)
 
-    # Finish W&B run
+    # Finish W&B run with error handling
     if args.use_wandb:
-        finish_wandb()
+        try:
+            finish_wandb()
+        except Exception as e:
+            print(f"Warning: W&B finish failed: {e}")
+
+    print("Training complete!")
     return
 
 if __name__ == "__main__":
