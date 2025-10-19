@@ -15,10 +15,13 @@ from transformers import T5TokenizerFast
 
 import torch
 
+# Import augmentation utilities
+from data_augmentation import SQLDataAugmenter, create_curriculum_stages
+
 PAD_IDX = 0
 
 class T5Dataset(Dataset):
-    def __init__(self, data_folder, split):
+    def __init__(self, data_folder, split, nl_queries=None, sql_queries=None):
         '''
         Skeleton for the class for performing data processing for the T5 model.
 
@@ -28,29 +31,52 @@ class T5Dataset(Dataset):
             * You want to provide the decoder some beginning of sentence token. Any extra-id on the
               T5Tokenizer should serve that purpose.
             * Class behavior should be different on the test set.
+
+        Args:
+            data_folder: Path to data folder
+            split: 'train', 'dev', or 'test'
+            nl_queries: Optional pre-loaded natural language queries (for curriculum/augmentation)
+            sql_queries: Optional pre-loaded SQL queries (for curriculum/augmentation)
         '''
         self.split = split
         self.data_folder = data_folder
         self.tokenizer = T5TokenizerFast.from_pretrained('google-t5/t5-small')
 
-        # Add ONLY SQL operators as special tokens (NOT keywords!)
+        # Add SQL comparison operators as special tokens (NOT keywords!)
         # Keywords like SELECT, FROM, WHERE, AND, OR, IN, ON cause problems
         # because they match as substrings in regular words:
         #   - "airport" contains "OR" -> would split incorrectly
         #   - "DISTINCT" contains "IN" -> would split incorrectly
         #   - "from_airport" contains "FROM" -> would split incorrectly
-        # Only add operators that won't appear as substrings in normal words
-        sql_operators = ['_<=', '_>=', '_!=', '_<>']
+        # But comparison operators are safe to add because they won't appear
+        # as substrings in regular text. We add them with surrounding spaces
+        # to match how they appear in SQL: "time > 800" not "time>800"
+        sql_operators = [
+            '_<',   # Less than (with spaces)
+            '_>',   # Greater than (with spaces)
+            '_<=',  # Less than or equal
+            '_>=',  # Greater than or equal
+            '_=',   # Equals (with spaces to distinguish from table=alias)
+            '_!=',  # Not equals
+            '_<>',  # Alternative not equals
+        ]
 
         # Check which tokens are not already in vocabulary
         new_tokens = [token for token in sql_operators if token not in self.tokenizer.get_vocab()]
 
         if new_tokens:
             num_added = self.tokenizer.add_tokens(new_tokens)
-            print(f"Added {num_added} SQL operator tokens to tokenizer")
+            print(f"Added {num_added} SQL comparison operator tokens to vocabulary")
+            print(f"  New vocab size: {len(self.tokenizer)}")
+        else:
+            print("All SQL operators already in vocabulary")
 
-        # Process the data
-        self.nl_queries, self.sql_queries = self.process_data(data_folder, split, self.tokenizer)
+        # Process the data - use provided queries if available (for curriculum/augmentation)
+        if nl_queries is not None and sql_queries is not None:
+            self.nl_queries = nl_queries
+            self.sql_queries = sql_queries
+        else:
+            self.nl_queries, self.sql_queries = self.process_data(data_folder, split, self.tokenizer)
 
     def process_data(self, data_folder, split, tokenizer):
         # Load natural language queries
@@ -227,18 +253,49 @@ def test_collate_fn(batch):
 
     return encoder_ids, encoder_mask, initial_decoder_inputs
 
-def get_dataloader(batch_size, split):
+def get_dataloader(batch_size, split, nl_queries=None, sql_queries=None):
     data_folder = 'data'
-    dset = T5Dataset(data_folder, split)
+    dset = T5Dataset(data_folder, split, nl_queries, sql_queries)
     shuffle = split == "train"
     collate_fn = normal_collate_fn if split != "test" else test_collate_fn
 
     dataloader = DataLoader(dset, batch_size=batch_size, shuffle=shuffle, collate_fn=collate_fn)
     return dataloader
 
-def load_t5_data(batch_size, test_batch_size):
+def load_t5_data(batch_size, test_batch_size, use_augmentation=False, augmentation_factor=2):
+    """
+    Load T5 data with optional augmentation
+
+    Args:
+        batch_size: Training batch size
+        test_batch_size: Test/dev batch size
+        use_augmentation: Whether to augment training data
+        augmentation_factor: How many augmented versions per example
+
+    Returns:
+        train_loader, dev_loader, test_loader, vocab_size
+    """
     print("Loading T5 data: training...")
-    train_loader = get_dataloader(batch_size, "train")
+
+    # Load original training data
+    data_folder = 'data'
+    train_nl = load_lines(os.path.join(data_folder, 'train.nl'))
+    train_sql = load_lines(os.path.join(data_folder, 'train.sql'))
+
+    # Apply data augmentation if requested
+    if use_augmentation:
+        print(f"\n{'='*60}")
+        print("APPLYING DATA AUGMENTATION")
+        print(f"{'='*60}")
+        augmenter = SQLDataAugmenter(seed=42)
+        train_nl, train_sql = augmenter.augment_dataset(
+            train_nl, train_sql,
+            augmentation_factor=augmentation_factor
+        )
+        print(f"{'='*60}\n")
+
+    train_loader = get_dataloader(batch_size, "train", train_nl, train_sql)
+
     print("Loading T5 data: dev...")
     dev_loader = get_dataloader(test_batch_size, "dev")
     print("Loading T5 data: test...")
@@ -249,6 +306,67 @@ def load_t5_data(batch_size, test_batch_size):
     print(f"Tokenizer vocabulary size: {vocab_size}")
 
     return train_loader, dev_loader, test_loader, vocab_size
+
+
+def load_t5_data_curriculum(batch_size, test_batch_size, num_stages=4,
+                           use_augmentation=False, augmentation_factor=2):
+    """
+    Load T5 data with curriculum learning stages
+
+    Args:
+        batch_size: Training batch size
+        test_batch_size: Test/dev batch size
+        num_stages: Number of curriculum stages
+        use_augmentation: Whether to augment training data
+        augmentation_factor: How many augmented versions per example
+
+    Returns:
+        stage_loaders: List of train_loaders for each curriculum stage
+        dev_loader: Development set loader
+        test_loader: Test set loader
+        vocab_size: Vocabulary size
+    """
+    print("Loading T5 data with CURRICULUM LEARNING...")
+    print(f"{'='*60}")
+
+    # Load original training data
+    data_folder = 'data'
+    train_nl = load_lines(os.path.join(data_folder, 'train.nl'))
+    train_sql = load_lines(os.path.join(data_folder, 'train.sql'))
+
+    # Apply data augmentation if requested (BEFORE creating curriculum stages)
+    if use_augmentation:
+        print(f"\nAPPLYING DATA AUGMENTATION FIRST")
+        print(f"{'='*60}")
+        augmenter = SQLDataAugmenter(seed=42)
+        train_nl, train_sql = augmenter.augment_dataset(
+            train_nl, train_sql,
+            augmentation_factor=augmentation_factor
+        )
+        print(f"{'='*60}\n")
+
+    # Create curriculum stages
+    print("CREATING CURRICULUM STAGES")
+    print(f"{'='*60}")
+    curriculum_stages = create_curriculum_stages(train_nl, train_sql, num_stages=num_stages)
+    print(f"{'='*60}\n")
+
+    # Create data loaders for each stage
+    stage_loaders = []
+    for stage_idx, (stage_nl, stage_sql) in enumerate(curriculum_stages):
+        loader = get_dataloader(batch_size, "train", stage_nl, stage_sql)
+        stage_loaders.append(loader)
+
+    print("Loading T5 data: dev...")
+    dev_loader = get_dataloader(test_batch_size, "dev")
+    print("Loading T5 data: test...")
+    test_loader = get_dataloader(test_batch_size, "test")
+
+    # Get the vocabulary size
+    vocab_size = len(stage_loaders[0].dataset.tokenizer)
+    print(f"Tokenizer vocabulary size: {vocab_size}")
+
+    return stage_loaders, dev_loader, test_loader, vocab_size
 
 
 def load_lines(path):

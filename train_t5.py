@@ -9,7 +9,7 @@ import wandb
 
 from t5_utils import initialize_model, initialize_optimizer_and_scheduler, save_model, load_model_from_checkpoint, setup_wandb, finish_wandb, clean_generated_sql
 from transformers import GenerationConfig
-from load_data import load_t5_data
+from load_data import load_t5_data, load_t5_data_curriculum
 from utils import compute_metrics, save_queries_and_records
 
 DEVICE = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
@@ -50,10 +50,23 @@ def get_args():
     parser.add_argument('--batch_size', type=int, default=16)
     parser.add_argument('--test_batch_size', type=int, default=16)
 
+    # Data augmentation and curriculum learning (for from-scratch training)
+    parser.add_argument('--use_augmentation', action='store_true',
+                        help="Apply data augmentation to training set (recommended for from-scratch)")
+    parser.add_argument('--augmentation_factor', type=int, default=2,
+                        help="How many augmented versions to create per example (1-5 recommended)")
+    parser.add_argument('--use_curriculum', action='store_true',
+                        help="Use curriculum learning (train on simple queries first)")
+    parser.add_argument('--curriculum_stages', type=int, default=4,
+                        help="Number of curriculum stages (2-6 recommended)")
+    parser.add_argument('--epochs_per_stage', type=int, default=20,
+                        help="How many epochs to train on each curriculum stage")
+
     args = parser.parse_args()
     return args
 
 def train(args, model, train_loader, dev_loader, optimizer, scheduler):
+    """Standard training loop (non-curriculum)"""
     best_f1 = -1
     epochs_since_improvement = 0
 
@@ -61,8 +74,8 @@ def train(args, model, train_loader, dev_loader, optimizer, scheduler):
     checkpoint_dir = os.path.join('checkpoints', f'{model_type}_experiments', args.experiment_name)
     gt_sql_path = os.path.join(f'data/dev.sql')
     gt_record_path = os.path.join(f'records/ground_truth_dev.pkl')
-    model_sql_path = os.path.join(f'results/t5_{model_type}_{args.experiment_name}_dev.sql')
-    model_record_path = os.path.join(f'records/t5_{model_type}_{args.experiment_name}_dev.pkl')
+    model_sql_path = os.path.join(f'results/t5_{model_type}_{args.experiment_name}_train_dev.sql')
+    model_record_path = os.path.join(f'records/t5_{model_type}_{args.experiment_name}_train_dev.pkl')
     for epoch in range(args.max_n_epochs):
         tr_loss = train_epoch(args, model, train_loader, optimizer, scheduler)
         print(f"Epoch {epoch}: Average train loss was {tr_loss}")
@@ -96,6 +109,90 @@ def train(args, model, train_loader, dev_loader, optimizer, scheduler):
         if epochs_since_improvement >= args.patience_epochs:
             print("Early stopping triggered.")
             break
+
+
+def train_curriculum(args, model, stage_loaders, dev_loader, optimizer, scheduler):
+    """
+    Curriculum learning training loop
+    Trains on progressively more complex data
+    """
+    best_f1 = -1
+    epochs_since_improvement = 0
+    global_epoch = 0
+
+    model_type = 'ft' if args.finetune else 'scr'
+    checkpoint_dir = os.path.join('checkpoints', f'{model_type}_experiments', args.experiment_name)
+    gt_sql_path = os.path.join(f'data/dev.sql')
+    gt_record_path = os.path.join(f'records/ground_truth_dev.pkl')
+
+    print(f"\n{'='*70}")
+    print("CURRICULUM LEARNING TRAINING")
+    print(f"{'='*70}")
+    print(f"Total stages: {len(stage_loaders)}")
+    print(f"Epochs per stage: {args.epochs_per_stage}")
+    print(f"Total epochs: {len(stage_loaders) * args.epochs_per_stage}")
+    print(f"{'='*70}\n")
+
+    # Train on each curriculum stage
+    for stage_idx, train_loader in enumerate(stage_loaders):
+        print(f"\n{'='*70}")
+        print(f"CURRICULUM STAGE {stage_idx + 1}/{len(stage_loaders)}")
+        print(f"Training set size: {len(train_loader.dataset)} examples")
+        print(f"{'='*70}\n")
+
+        # Train for specified epochs on this stage
+        for stage_epoch in range(args.epochs_per_stage):
+            tr_loss = train_epoch(args, model, train_loader, optimizer, scheduler)
+            print(f"Stage {stage_idx + 1}, Epoch {stage_epoch} (Global Epoch {global_epoch}): Train loss = {tr_loss:.4f}")
+            model_sql_path = os.path.join(f'results/t5_{model_type}_{args.experiment_name}_stg{stage_idx}_ep{stage_epoch}_dev.sql')
+            model_record_path = os.path.join(f'records/t5_{model_type}_{args.experiment_name}_stg{stage_idx}_ep{stage_epoch}_dev.pkl')
+
+            # Evaluate every epoch for accurate best model tracking and early stopping
+            print("Evaluating on dev set...")
+            eval_loss, record_f1, record_em, sql_em, error_rate = eval_epoch(
+                args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_path, model_record_path
+            )
+            print(f"  Dev loss: {eval_loss:.4f}, Record F1: {record_f1:.4f}, "
+                  f"Record EM: {record_em:.4f}, SQL EM: {sql_em:.4f}, Error: {error_rate*100:.2f}%")
+
+            if args.use_wandb:
+                result_dict = {
+                    'train/loss': tr_loss,
+                    'train/stage': stage_idx + 1,
+                    'dev/loss': eval_loss,
+                    'dev/record_f1': record_f1,
+                    'dev/record_em': record_em,
+                    'dev/sql_em': sql_em,
+                    'dev/error_rate': error_rate,
+                }
+                wandb.log(result_dict, step=global_epoch)
+
+            # Track best model
+            if record_f1 > best_f1:
+                best_f1 = record_f1
+                epochs_since_improvement = 0
+                save_model(checkpoint_dir, model, best=True)
+                print(f"  ✓ New best F1: {best_f1:.4f}")
+            else:
+                epochs_since_improvement += 1
+
+            # Save checkpoint at end of each stage
+            if stage_epoch == args.epochs_per_stage - 1:
+                save_model(checkpoint_dir, model, best=False)
+
+            global_epoch += 1
+            # Early stopping check
+            if epochs_since_improvement >= args.patience_epochs:
+                print(f"\nEarly stopping triggered after {global_epoch} epochs.")
+                return
+
+        print(f"\n✓ Completed Stage {stage_idx + 1}/{len(stage_loaders)}")
+        print(f"  Best F1 so far: {best_f1:.4f}\n")
+
+    print(f"\n{'='*70}")
+    print(f"CURRICULUM TRAINING COMPLETE")
+    print(f"Best F1 achieved: {best_f1:.4f}")
+    print(f"{'='*70}\n")
 
 def train_epoch(args, model, train_loader, optimizer, scheduler):
     model.train()
@@ -285,14 +382,51 @@ def main():
             print("Continuing without W&B...")
             args.use_wandb = False
 
-    # Load the data and the model
-    train_loader, dev_loader, test_loader, vocab_size = load_t5_data(args.batch_size, args.test_batch_size)
-    model = initialize_model(args, vocab_size)
-    optimizer, scheduler = initialize_optimizer_and_scheduler(args, model, len(train_loader))
+    # Print configuration
+    print(f"\n{'='*70}")
+    print("TRAINING CONFIGURATION")
+    print(f"{'='*70}")
+    print(f"Mode: {'Fine-tuning' if args.finetune else 'Training from scratch'}")
+    print(f"Data Augmentation: {'Enabled' if args.use_augmentation else 'Disabled'}")
+    if args.use_augmentation:
+        print(f"  Augmentation factor: {args.augmentation_factor}x")
+    print(f"Curriculum Learning: {'Enabled' if args.use_curriculum else 'Disabled'}")
+    if args.use_curriculum:
+        print(f"  Curriculum stages: {args.curriculum_stages}")
+        print(f"  Epochs per stage: {args.epochs_per_stage}")
+    print(f"Max epochs: {args.max_n_epochs if not args.use_curriculum else args.curriculum_stages * args.epochs_per_stage}")
+    print(f"Batch size: {args.batch_size}")
+    print(f"Learning rate: {args.learning_rate}")
+    print(f"{'='*70}\n")
 
-    # Train
+    # Load the data and the model based on configuration
+    if args.use_curriculum:
+        # Use curriculum learning with optional augmentation
+        stage_loaders, dev_loader, test_loader, vocab_size = load_t5_data_curriculum(
+            args.batch_size, args.test_batch_size,
+            num_stages=args.curriculum_stages,
+            use_augmentation=args.use_augmentation,
+            augmentation_factor=args.augmentation_factor
+        )
+        train_loader_for_optimizer = stage_loaders[0]  # Use first stage for optimizer init
+    else:
+        # Standard training with optional augmentation
+        train_loader, dev_loader, test_loader, vocab_size = load_t5_data(
+            args.batch_size, args.test_batch_size,
+            use_augmentation=args.use_augmentation,
+            augmentation_factor=args.augmentation_factor
+        )
+        train_loader_for_optimizer = train_loader
+
+    model = initialize_model(args, vocab_size)
+    optimizer, scheduler = initialize_optimizer_and_scheduler(args, model, len(train_loader_for_optimizer))
+
+    # Train based on mode
     print("Starting training...")
-    train(args, model, train_loader, dev_loader, optimizer, scheduler)
+    if args.use_curriculum:
+        train_curriculum(args, model, stage_loaders, dev_loader, optimizer, scheduler)
+    else:
+        train(args, model, train_loader, dev_loader, optimizer, scheduler)
 
     # Evaluate
     print("Starting evaluation on trained model with dev set...")
@@ -306,7 +440,7 @@ def main():
     gt_record_path = os.path.join(f'records/ground_truth_dev.pkl')
     model_sql_path = os.path.join(f'results/t5_{model_type}_{experiment_name}_dev.sql')
     model_record_path = os.path.join(f'records/t5_{model_type}_{experiment_name}_dev.pkl')
-    dev_loss, dev_record_em, dev_record_f1, dev_sql_em, dev_error_rate = eval_epoch(args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_path, model_record_path)
+    dev_loss, dev_record_f1, dev_record_em, dev_sql_em, dev_error_rate = eval_epoch(args, model, dev_loader, gt_sql_path, model_sql_path, gt_record_path, model_record_path)
     print(f"Dev set results: Loss: {dev_loss}, Record F1: {dev_record_f1}, Record EM: {dev_record_em}, SQL EM: {dev_sql_em}")
     print(f"Dev set results: {dev_error_rate*100:.2f}% of the generated outputs led to SQL errors")
 
