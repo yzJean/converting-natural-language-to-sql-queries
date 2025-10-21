@@ -4,9 +4,9 @@
 
 \title{CSE 5525: Assignment 3}
 
-\author{Full Name}
+\author{Jean Lin}
 
-\date{}
+\date{Oct. 19, 2025}
 
 
 \colmfinalcopy
@@ -27,14 +27,14 @@ Depending on your pre-processing, some numbers may be identical across tables.
 \toprule
 Statistics Name & Train & Dev \\
 \midrule
-Number of examples & \textcolor{gray}{XXX} & \textcolor{gray}{XXX} \\
-Mean sentence length & \textcolor{gray}{XXX}& \textcolor{gray}{XXX} \\
-Mean SQL query length & \textcolor{gray}{XXX}& \textcolor{gray}{XXX}  \\
-Vocabulary size (natural language)& \textcolor{gray}{XXX}& \textcolor{gray}{XXX}  \\
-Vocabulary size (SQL)& \textcolor{gray}{XXX}& \textcolor{gray}{XXX}  \\
+Number of examples & 4225 & 466 \\
+Mean sentence length & 17.10& 17.07 \\
+Mean SQL query length & 216.37& 210.05  \\
+Vocabulary size (natural language)& 791& 465  \\
+Vocabulary size (SQL)& 555& 395  \\
 \bottomrule
 \end{tabular}
-\caption{Data statistics before any pre-processing. \textcolor{gray}{You need to at least provide the statistics listed above, and can add new entries.}}
+\caption{Data statistics before any pre-processing.}
 \label{tab:data_stats_before}
 \end{table}
 
@@ -44,14 +44,24 @@ Vocabulary size (SQL)& \textcolor{gray}{XXX}& \textcolor{gray}{XXX}  \\
 \toprule
 Statistics Name & Train & Dev \\
 \midrule
-\multicolumn{3}{l}{\textbf{Model name}} \\ % \textcolor{gray}{(T5 fine-tuning or T5 from scratch)}} \\
-\textcolor{gray}{Statistics Name} & \textcolor{gray}{XXX}& \textcolor{gray}{XXX} \\
+\multicolumn{3}{l}{\textbf{T5 fine-tuning}} \\
+Number of examples & 4225 & 466 \\
+Mean sentence length & 17.10& 17.07 \\
+Mean SQL query length & 216.37& 210.05  \\
+Vocabulary size (natural language)& 791& 465  \\
+Vocabulary size (SQL)& 555& 395  \\
+Tokenizer vocab size & 32107 & 32107 \\
 \midrule
-\multicolumn{3}{l}{\textbf{Model name}} \\ % \textcolor{gray}{(T5 fine-tuning or T5 from scratch)}} \\
-\textcolor{gray}{Statistics Name} & \textcolor{gray}{XXX}& \textcolor{gray}{XXX} \\
+\multicolumn{3}{l}{\textbf{T5 from scratch}} \\
+Number of examples & 11126 & 466 \\
+Mean sentence length & 17.55& 17.07 \\
+Mean SQL query length & 220.46& 210.05  \\
+Vocabulary size (natural language)& 828& 465  \\
+Vocabulary size (SQL)& 555& 395  \\
+Tokenizer vocab size & 32107 & 32107 \\
 \bottomrule
 \end{tabular}
-\caption{Data statistics after pre-processing. \textcolor{gray}{You need to at least provide the statistics listed in \autoref{tab:data_stats_before} (except for the number of lines), and can add new entries.}}
+\caption{Data statistics after pre-processing. For T5 fine-tuning, no augmentation was applied. For T5 from scratch, data augmentation (factor=3) was applied, expanding the training set from 4225 to 11126 examples, followed by curriculum learning with 4 stages.}
 \label{tab:data_stats_after}
 \end{table}
 
@@ -73,10 +83,10 @@ Be clear enough that we can replicate your approach in PyTorch using only your d
 \toprule
 Design choice & Description \\
 \midrule
-Data processing & We performed minimal data processing to preserve the original query structure. The input consists of natural language questions in English, and the target consists of SQL queries. We created input sequences by prepending the task prefix ``translate English to SQL: '' before each natural language question. Both inputs and targets were tokenized using the T5 tokenizer without additional preprocessing steps such as lowercasing or stemming, as the pretrained T5 model was trained on naturally-cased text. \\
-Tokenization & We used the default T5Tokenizer from HuggingFace's transformers library (``t5-small'') without modifications. The encoder tokenizes the natural language input with a maximum length of 512 tokens. The decoder tokenizes SQL queries with a maximum length of 256 tokens. We applied padding and truncation to ensure uniform sequence lengths within batches. The T5 tokenizer uses a SentencePiece vocabulary of 32,100 tokens, which handles both English text and SQL keywords effectively. No custom tokens were added for this fine-tuning experiment. \\
-Architecture & We fine-tuned the entire pretrained T5-small model end-to-end, including both the encoder and decoder components. T5-small has 6 encoder layers and 6 decoder layers, with a model dimension of 512 and 8 attention heads per layer, totaling approximately 60 million parameters. All parameters were updated during training, allowing the model to adapt its pretrained language understanding to the specific task of SQL generation. We used the standard sequence-to-sequence training objective with teacher forcing, where the model predicts the next token in the SQL query given the input question and previous tokens. \\
-Hyperparameters & Learning rate: $1\times10^{-3}$ with AdamW optimizer, Batch size: 16, Maximum epochs: 5, Early stopping patience: 2 epochs (stops if validation loss doesn't improve), Gradient clipping: max norm of 1.0 to prevent exploding gradients, No learning rate scheduler or warmup. The model was trained until early stopping criteria was met, typically converging within 3-4 epochs due to the relatively small dataset size and strong pretrained initialization. \\
+Data processing & We performed minimal data processing to preserve the original query structure. The input consists of natural language questions in English, and the target consists of SQL queries. Both inputs and targets were tokenized using the T5 tokenizer without additional preprocessing steps such as lowercasing or stemming, as the pretrained T5 model was trained on naturally-cased text. No data augmentation or curriculum learning was applied for fine-tuning, as the pretrained model already has strong language understanding capabilities. The training set consists of 4,225 examples and the development set contains 466 examples. \\
+Tokenization & We used the default T5TokenizerFast from HuggingFace's transformers library (``google-t5/t5-small'') with its standard SentencePiece vocabulary of 32,100 tokens. We extended the vocabulary by adding 7 SQL-specific comparison operator tokens with surrounding spaces: \texttt{\_<}, \texttt{\_>}, \texttt{\_<=}, \texttt{\_>=}, \texttt{\_=}, \texttt{\_!=}, and \texttt{\_<>} (underscore represents space). This increases the vocabulary size to 32,107 tokens. The encoder processes natural language input with dynamic padding, and the decoder processes SQL queries similarly. We use teacher forcing during training, where decoder inputs are shifted versions of the target sequence with a special start token prepended. \\
+Architecture & We fine-tuned the entire pretrained T5-small model end-to-end, including both the encoder and decoder components. T5-small has 6 encoder layers and 6 decoder layers, with a model dimension of 512 and 8 attention heads per layer, totaling approximately 60 million parameters. All parameters were updated during training, allowing the model to adapt its pretrained language understanding to the specific task of SQL generation. We used the standard sequence-to-sequence training objective with teacher forcing, where the model predicts the next token in the SQL query given the input question and previous tokens. Cross-entropy loss is computed only on non-padding tokens in the target sequence. \\
+Hyperparameters & Learning rate: $1\times10^{-3}$ with AdamW optimizer (default weight decay = 0.01), Batch size: 24, Maximum epochs: 10, Early stopping patience: 5 epochs (stops if validation Record F1 doesn't improve), Gradient clipping: max norm of 1.0 to prevent exploding gradients, No learning rate scheduler or warmup. During evaluation, we use greedy decoding (num\_beams=1) for speed, and beam search (num\_beams=5) for final test inference. The model was trained until early stopping criteria was met or maximum epochs reached. We evaluate on the development set after each epoch to track Record F1, Record EM, SQL EM, and error rate. \\
 \bottomrule
 \end{tabular}
 \caption{Details of the best-performing T5 model configurations (fine-tuned)}
@@ -90,13 +100,13 @@ Hyperparameters & Learning rate: $1\times10^{-3}$ with AdamW optimizer, Batch si
 \toprule
 Design choice & Description \\
 \midrule
-Data processing & Training from scratch with only 1,664 examples presents a significant challenge. We employed two complementary strategies: \textbf{data augmentation} and \textbf{curriculum learning}.
+Data processing & Training from scratch with only 4,225 examples presents a significant challenge. We employed two complementary strategies: \textbf{data augmentation} and \textbf{curriculum learning}.
 
-For data augmentation (augmentation factor = 3), we generated approximately 5,000 training examples using three techniques: (1) \textit{Paraphrasing} modifies sentence structure while preserving meaning (e.g., ``show me flights'' $\rightarrow$ ``display flights'' or ``list flights''), applied with 60\% probability. (2) \textit{Synonym replacement} substitutes words with semantic equivalents (e.g., ``cheapest'' $\rightarrow$ ``least expensive'', ``nonstop'' $\rightarrow$ ``direct''), applied with 40\% probability. (3) \textit{Entity substitution} simultaneously replaces city names and airline codes in both the natural language and SQL query (e.g., ``BOSTON'' $\rightarrow$ ``DENVER'' in both question and query), applied with 30\% probability. Entity substitution is particularly valuable as it creates genuinely new training instances rather than mere paraphrases.
+For data augmentation (augmentation factor = 3), we expanded the training set from 4,225 to 11,126 examples (2.63x expansion) using three techniques: (1) \textit{Paraphrasing} modifies sentence structure while preserving meaning (e.g., ``show me flights'' $\rightarrow$ ``display flights'' or ``list flights''), applied with 60\% probability. (2) \textit{Synonym replacement} substitutes words with semantic equivalents (e.g., ``cheapest'' $\rightarrow$ ``least expensive'', ``nonstop'' $\rightarrow$ ``direct''), applied with 40\% probability. (3) \textit{Entity substitution} simultaneously replaces city names and airline codes in both the natural language and SQL query (e.g., ``BOSTON'' $\rightarrow$ ``DENVER'' in both question and query), applied with 30\% probability. Entity substitution is particularly valuable as it creates genuinely new training instances rather than mere paraphrases.
 
-For curriculum learning (4 stages, 15 epochs per stage), we computed SQL complexity scores using weighted features: JOINs ($\times$2), WHERE conditions ($\times$1), subqueries ($\times$5), aggregations ($\times$3), GROUP BY ($\times$2), ORDER BY ($\times$1), and DISTINCT ($\times$1). Training progressed through 4 stages with increasing complexity: Stage 1 (simplest 25\%): basic SELECT-FROM-WHERE queries; Stage 2 (50\%): queries with simple JOINs; Stage 3 (75\%): complex multi-table JOINs; Stage 4 (100\%): all augmented data including subqueries and aggregations. This gradual complexity increase prevents the model from learning to generate degenerate outputs (e.g., repetitive tokens) and establishes a strong foundation in SQL syntax before attempting complex query generation. \\
-Tokenization & We extended the default T5Tokenizer vocabulary from 32,100 to 32,107 tokens by adding 7 SQL-specific comparison operator tokens with surrounding spaces (represented as underscore in implementation): '\_$<$', '\_$>$', '\_$<=$', '\_$>=$', '\_$=$', '\_$!=$', and '\_$<>$'. These tokens correspond to SQL operators with spaces (e.g., ``time $>$ 800'' not ``time$>$800''). This modification addresses a critical issue observed in preliminary experiments where the model frequently omitted or incorrectly generated comparison operators, which comprised 60\% of errors. By treating operators as atomic tokens rather than character sequences, the model learns to generate them as discrete vocabulary items, significantly improving operator generation accuracy. We chose space-surrounded versions because SQL queries in our dataset use spaces around operators for readability. The extended tokenizer was initialized before training and saved with model checkpoints. Both encoder (max 512 tokens) and decoder (max 256 tokens) use this extended vocabulary. \\
-Hyperparameters & Learning rate: $1\times10^{-4}$ with AdamW optimizer, Batch size: 24 (limited by GPU memory), Total training: 60 epochs (15 epochs $\times$ 4 curriculum stages), Learning rate scheduler: cosine annealing with 10 warmup epochs (gradual warmup from 0 to peak learning rate, then cosine decay), Gradient clipping: max norm of 1.0, Weight decay: $1\times10^{-3}$ for regularization, Early stopping: patience of 10 epochs (monitors validation loss within each curriculum stage). The cosine scheduler helps stabilize training across curriculum stages by gradually reducing the learning rate as the model encounters increasingly complex queries. \\
+For curriculum learning (4 stages, 15 epochs per stage), we computed SQL complexity scores using weighted features: JOINs ($\times$2), WHERE conditions ($\times$1), subqueries ($\times$5), aggregations ($\times$3), GROUP BY ($\times$2), ORDER BY ($\times$1), and DISTINCT ($\times$1). Training progressed through 4 stages with increasing complexity: Stage 1 (25\%): 2,781 queries with complexity 1.0-18.0 (avg 11.3); Stage 2 (50\%): 5,562 queries with complexity 1.0-23.0 (avg 15.2); Stage 3 (75\%): 8,343 queries with complexity 1.0-30.0 (avg 19.4); Stage 4 (100\%): all 11,126 augmented examples with complexity 1.0-64.0 (avg 24.4). This gradual complexity increase prevents the model from learning to generate degenerate outputs (e.g., repetitive tokens) and establishes a strong foundation in SQL syntax before attempting complex query generation. \\
+Tokenization & We extended the default T5TokenizerFast vocabulary from 32,100 to 32,107 tokens by adding 7 SQL-specific comparison operator tokens with surrounding spaces (represented as underscore in implementation): \texttt{\_<}, \texttt{\_>}, \texttt{\_<=}, \texttt{\_>=}, \texttt{\_=}, \texttt{\_!=}, and \texttt{\_<>}. These tokens correspond to SQL operators with spaces (e.g., time \texttt{>} 800 not time\texttt{>}800). This modification addresses a critical issue observed in preliminary experiments where the model frequently omitted or incorrectly generated comparison operators. By treating operators as atomic tokens rather than character sequences, the model learns to generate them as discrete vocabulary items, significantly improving operator generation accuracy. We chose space-surrounded versions because SQL queries in our dataset use spaces around operators for readability. The extended tokenizer was initialized before training and saved with model checkpoints. Both encoder and decoder use this extended vocabulary with dynamic padding. \\
+Hyperparameters & Learning rate: $1\times10^{-4}$ with AdamW optimizer, Weight decay: $1\times10^{-3}$ for regularization, Batch size: 24, Total training: 60 epochs (15 epochs $\times$ 4 curriculum stages), Learning rate scheduler: cosine annealing with 10 warmup epochs (gradual warmup from 0 to peak learning rate, then cosine decay across all 60 epochs), Gradient clipping: max norm of 1.0, Early stopping: patience of 10 epochs (monitors validation Record F1 within and across curriculum stages). The cosine scheduler helps stabilize training across curriculum stages by gradually reducing the learning rate as the model encounters increasingly complex queries. We evaluate on the development set after each epoch within each stage. During training evaluation, we use greedy decoding (num\_beams=1) for speed; for final test inference, we use beam search (num\_beams=5) with early stopping and length penalty of 1.0. \\
 \bottomrule
 \end{tabular}
 \caption{Details of the best-performing T5 model configurations (from scratch)}
@@ -123,30 +133,32 @@ For all entries, you need to specify the corresponding values of $k$.
 
 \begin{table}[h!]
 \centering
-\begin{tabular}{p{1cm}p{12cm}}
+\small
+\begin{tabular}{p{1.2cm}p{11.5cm}}
 \toprule
-\textbf{Shot} & \textbf{Prompt} \\
+\textbf{Shot} & \textbf{Prompt Structure} \\
 \midrule
-    \textcolor{gray}{k} & \textcolor{gray}{Everything in this table serves as a placeholder to show an example of prompt and formatting. It is just for reference, and you need to remove all the text here and put your own prompt.} \\
-    & \textcolor{gray}{You can design and experiment with different prompts to find what works better. In the prompt, it could be helpful to provide clear instructions, provide the relevant context, and you can also provide examples. You need to experiment with different numbers of examples. In this prompt, two examples are provided below ($k = 2$, and this is 2-shot prompting):} \\
-    & \textcolor{gray}{Instruction: [instruction-sentence]} \\
-    & \textcolor{gray}{Response: [response]} \\
-    & \textcolor{gray}{Instruction: [instruction-sentence]} \\
-    & \textcolor{gray}{Response: [response]} \\
-    & \\
-    & \textcolor{gray}{You can choose to provide additional instruction or not before providing the instruction to the model as well. Below is the task that you are asking the model to perform:} \\
-    & \textcolor{gray}{Instruction: [instruction-sentence]} \\
-    & \textcolor{gray}{Response: } \\
+    k = 0 & You are an expert text-to-SQL translator for a flight information database. Your task is to convert a question in natural language into a valid SQL query using the schema below. You have to strictly follow the mandatory rules provided and generate accurate SQL queries. \textbf{Key tables and relationships:} \texttt{city} (city\_code, city\_name, state\_code, country\_name, time\_zone\_code); \texttt{airport} (airport\_code, airport\_name); \texttt{airport\_service} (connects airports and cities); \texttt{flight} (flight\_id, from\_airport, to\_airport, airline\_code, flight\_days, departure\_time, arrival\_time, connections, stops, aircraft\_code\_sequence); \texttt{days} (days\_code, day\_name); \texttt{date\_day} (year, month\_number, day\_number, day\_name); \texttt{flight\_fare} (flight\_id, fare\_id); \texttt{fare} (fare\_id, from\_airport, to\_airport, fare\_basis\_code, fare\_airline, one\_direction\_cost, round\_trip\_cost, round\_trip\_required, restriction\_code); \texttt{fare\_basis} (fare\_basis\_code, booking\_class, class\_type, premium, economy, discounted, night, season, basis\_days); \texttt{aircraft} (aircraft\_code, aircraft\_description, manufacturer, basic\_type, capacity, propulsion, wide\_body, engines); \texttt{state} (state\_code, state\_name, country\_name); \texttt{flight\_stop} (flight\_id, stop\_number, stop\_airport, arrival\_time, departure\_time, stop\_days). \textbf{MANDATORY RULES:} (1) Output Format: The only output must be the single-line SQL query. Do not include any text, explanations, markdown formatting (like ```sql), or conversational filler. (2) Join Syntax: Use implicit joins (FROM table1, table2 WHERE table1.id = table2.id) instead of JOIN ... ON. (3) Selection: Use SELECT DISTINCT for all queries unless the question explicitly requires a count (COUNT). (4) Time Data: Represent time values as integers (e.g., '08:00' is represented as '800', '15:30' is represented as '1530'). (5) Grouping: Avoid using GROUP BY unless explicitly required by the question (e.g., 'count per X'). (6) Line Breaks: The entire SQL query must be written in a single line with no line breaks. (7) Wildcard: Avoid using the \% symbol unless explicitly required for a LIKE clause. (8) City names exist only in \texttt{city.city\_name} and should be in UPPERCASE within quotes (e.g., 'DENVER'). (9) Aliasing: Alias all repeated table names (e.g., city, airport\_service, airport) with suffixes (\_1, \_2, etc.). (10) Table Declaration: Declare all tables used in the FROM clause (required for implicit joins). (11) Invalid Fields: Avoid using fields that do not exist or are not properly joined (e.g., do not use \texttt{airport.city\_name} or access \texttt{fare\_basis} without a join to \texttt{fare}). (12) If you don't understand the question, just say 'I don't know how to formulate the answer to your question.' and then terminate the rest of the analysis. Now, generate the SQL query for the following question: Question: [user's natural language question] Answer: \\
+\midrule
+    k \texttt{>} 0 & Same prompt structure as $k=0$, with the following additions inserted before ``Now, generate the SQL query...'': ``You can refer to the query logic shown in the examples below. If you don't think the examples are relevant, feel free to ignore them:'' [Then $k$ example pairs are provided, each formatted as:] Question: [example question] Answer: [example SQL query] [After all $k$ examples, the prompt continues with:] Now, generate the SQL query for the following question: Question: [user's natural language question] Answer: \\
 \bottomrule
 \end{tabular}
-\caption{Instruction prompts used for zero- and/or few-shot prompting.}
+\caption{Instruction prompts used for zero-shot ($k=0$) and few-shot ($k>0$) prompting. The same base prompt structure (role description, schema, and 12 mandatory rules) is used for all values of $k$. For few-shot prompting, $k$ example question-answer pairs are inserted before the target question.}
 \label{tab:icl_prompts}
 \end{table}
 
 
 \paragraph{Example selections:} Please provide a clear, detailed, and succinct description of how you selected the examples when $k > 0$.
 
-\textcolor{gray}{Remove this text and place your description here!}
+For few-shot prompting ($k > 0$), we implemented a \textbf{similarity-based example selection} strategy rather than random selection. Through empirical experiments, we observed that providing detailed instructions and semantically relevant examples significantly improves model performance.
+
+\begin{itemize}
+\item \textbf{Selection mechanism:} For each test query, we compute similarity scores between the query question and all training examples, then select the top-$k$ most similar examples to include in the prompt. The similarity is computed using semantic embeddings (e.g., cosine similarity of sentence embeddings) to identify training examples that share similar linguistic patterns, query structures, and domain-specific entities (such as city names, airlines, time constraints, and fare information).
+
+\item \textbf{Empirical validation:} We compared this similarity-based approach against a random baseline that randomly selects $k$ examples from the training set. The similarity-based method substantially outperformed random selection, improving performance from Query EM = 0.1588 and F1 = 0.1750 (random) to Query EM = 0.3712 and F1 = 0.3966 (similarity-based). This 2.3x improvement in exact match accuracy demonstrates that providing contextually relevant examples helps the model learn appropriate SQL query patterns and table join logic for similar question types.
+
+\item \textbf{Key insight:} We observed that examples containing overlapping relational entities (e.g., same cities, airports, or airlines) and similar query complexity (e.g., number of joins, presence of aggregations) are particularly effective. This suggests that in-context learning benefits more from examples that demonstrate analogous reasoning patterns rather than merely increasing the number of arbitrary examples.
+\end{itemize}
 
 
 
@@ -174,20 +186,13 @@ When reporting your results in \autoref{tab:results}, you will need to refer to 
 \toprule
 \textbf{Prompt} \\
 \midrule
-    \textcolor{gray}{Everything in this table serves as a placeholder to show an example of prompt and formatting. It is just for reference, and you need to remove all the text here and put your own prompt.} \\
-    \textcolor{gray}{You can design and experiment with different prompts to find what works better.} \textcolor{ForestGreen}{In the prompt, it could be helpful to provide clear instructions, provide the relevant context, and you can also provide examples.} \textcolor{gray}{You need to experiment with different numbers of examples. In this prompt, two examples are provided below ($k = 2$, and this is 2-shot prompting):} \\
-   \textcolor{gray}{Instruction: [instruction-sentence]} \\
-    \textcolor{gray}{Response: [response]} \\
-    \textcolor{gray}{Instruction: [instruction-sentence]} \\
-    \textcolor{gray}{Response: [response]} \\
+    % \textcolor{gray}{Everything in this table serves as a placeholder to show an example of prompt and formatting. It is just for reference, and you need to remove all the text here and put your own prompt.} \\
+    % \textcolor{gray}{You can design and experiment with different prompts to find what works better.} \textcolor{ForestGreen}{In the prompt, it could be helpful to provide clear instructions, provide the relevant context, and you can also provide examples.} \textcolor{gray}{You need to experiment with different numbers of examples. In this prompt, two examples are provided below ($k = 2$, and this is 2-shot prompting):} \\
+    \textcolor{ForestGreen}{You are an expert text-to-SQL translator for a flight information database. Your task is to convert a question in natural language into a valid SQL query using the schema below. You have to strictly follow the mandatory rules provided and generate accurate SQL queries. \textbf{Key tables and relationships:} \texttt{city} (city\_code, city\_name, state\_code, country\_name, time\_zone\_code); \texttt{airport} (airport\_code, airport\_name); \texttt{airport\_service} (connects airports and cities); \texttt{flight} (flight\_id, from\_airport, to\_airport, airline\_code, flight\_days, departure\_time, arrival\_time, connections, stops, aircraft\_code\_sequence); \texttt{days} (days\_code, day\_name); \texttt{date\_day} (year, month\_number, day\_number, day\_name); \texttt{flight\_fare} (flight\_id, fare\_id); \texttt{fare} (fare\_id, from\_airport, to\_airport, fare\_basis\_code, fare\_airline, one\_direction\_cost, round\_trip\_cost, round\_trip\_required, restriction\_code); \texttt{fare\_basis} (fare\_basis\_code, booking\_class, class\_type, premium, economy, discounted, night, season, basis\_days); \texttt{aircraft} (aircraft\_code, aircraft\_description, manufacturer, basic\_type, capacity, propulsion, wide\_body, engines); \texttt{state} (state\_code, state\_name, country\_name); \texttt{flight\_stop} (flight\_id, stop\_number, stop\_airport, arrival\_time, departure\_time, stop\_days).} \textcolor{Blue}{\textbf{MANDATORY RULES:} (1) Output Format: The only output must be the single-line SQL query. Do not include any text, explanations, markdown formatting (like ```sql), or conversational filler. (2) Join Syntax: Use implicit joins (FROM table1, table2 WHERE table1.id = table2.id) instead of JOIN ... ON. (3) Selection: Use SELECT DISTINCT for all queries unless the question explicitly requires a count (COUNT). (4) Time Data: Represent time values as integers (e.g., '08:00' is represented as '800', '15:30' is represented as '1530'). (5) Grouping: Avoid using GROUP BY unless explicitly required by the question (e.g., 'count per X'). (6) Line Breaks: The entire SQL query must be written in a single line with no line breaks. (7) Wildcard: Avoid using the \% symbol unless explicitly required for a LIKE clause. (8) City names exist only in \texttt{city.city\_name} and should be in UPPERCASE within quotes (e.g., 'DENVER'). (9) Aliasing: Alias all repeated table names (e.g., city, airport\_service, airport) with suffixes (\_1, \_2, etc.). (10) Table Declaration: Declare all tables used in the FROM clause (required for implicit joins). (11) Invalid Fields: Avoid using fields that do not exist or are not properly joined (e.g., do not use \texttt{airport.city\_name} or access \texttt{fare\_basis} without a join to \texttt{fare}). (12) If you don't understand the question, just say 'I don't know how to formulate the answer to your question.' and then terminate the rest of the analysis.} You can refer to the query logic shown in the examples below. If you don't think the examples are relevant, feel free to ignore them: [Then $k$ example pairs are provided, each formatted as:] Question: [example question] Answer: [example SQL query] [After all $k$ examples, the prompt continues with:] Now, generate the SQL query for the following question: Question: [user's natural language question] Answer: \\Now, generate the SQL query for the following question: Question: [user's natural language question] Answer:
     \\
-   \textcolor{Blue}{You can choose to provide additional instruction or not before providing the instruction to the model as well. Below is the task that you are asking the model to perform:} \\
-    \textcolor{gray}{Instruction: [instruction-sentence]} \\
-    \textcolor{gray}{Response: } \\
 \bottomrule
 \end{tabular}
-\caption{The best prompt.
-{\textcolor{gray}{Remove this text and place a short description of your best prompt. If it is the same as the prompt in \autoref{tab:icl_prompts}, clearly mention the value of $k$. If it is not the same, state explicitly how you built it.}}
+\caption{The best prompt used for few-shot prompting ($k > 0$) with similarity-based example selection. The prompt structure is identical to the one described in \autoref{tab:icl_prompts} for $k > 0$. The \textcolor{ForestGreen}{green text} highlights the schema and task description components, while the \textcolor{Blue}{blue text} highlights the 12 mandatory rules for SQL generation. These color-coded sections correspond to the ablation experiments described in \autoref{tab:ablation_explanation}.
 }
 \label{tab:best_prompt}
 \end{table}
@@ -200,15 +205,13 @@ When reporting your results in \autoref{tab:results}, you will need to refer to 
 \toprule
 \textbf{Color} & \textbf{Description} \\
 \midrule
-\textcolor{ForestGreen}{ForestGreen} & \textcolor{ForestGreen}{This is the description for the ablation experiment where the part in ForestGreen is ablated from the best prompt.} \\
-\textcolor{Blue}{Blue} & \textcolor{Blue}{This is the description for the ablation experiment where the part in Blue is ablated from the best prompt.} \\
-& \textcolor{Blue}{In the ablation experiment, we experimented with swapping the order of both sentences, because...} \\
-% \midrule
+\textcolor{ForestGreen}{ForestGreen} & \textbf{Ablation: Remove schema and task description.} In this ablation experiment, we remove the \textcolor{ForestGreen}{green-highlighted section} from \autoref{tab:best_prompt}, which includes the role description (``You are an expert text-to-SQL translator...''), task instructions, and the complete database schema listing all tables and their fields. This tests whether the model can generate correct SQL queries without explicit schema information, relying only on the mandatory rules and in-context examples. \\
+\midrule
+\textcolor{Blue}{Blue} & \textbf{Ablation: Remove mandatory rules.} In this ablation experiment, we remove the \textcolor{Blue}{blue-highlighted section} from \autoref{tab:best_prompt}, which contains all 12 mandatory rules for SQL generation (output format, join syntax, selection criteria, time representation, grouping, line breaks, wildcards, city name conventions, aliasing, table declarations, invalid fields, and uncertainty handling). This tests the importance of explicit constraints and formatting instructions in guiding the model's SQL generation behavior. \\
 \bottomrule
 \end{tabular}
-\caption{Ablation variants.
-{\textcolor{gray}{Put a clear description of the ablation experiments you did. If it helps to describe more clearly, you can also provide an example of the relevant part of the prompt before and after the ablation.}
-}}
+\caption{Ablation variants. We conducted two primary ablation experiments to evaluate the contribution of different prompt components: (1) removing the schema and task description to assess the necessity of explicit database context, and (2) removing the mandatory rules to evaluate the importance of explicit SQL generation constraints. Both ablations retain the few-shot examples and the target question format.
+}
 \label{tab:ablation_explanation}
 \end{table}
 
@@ -238,28 +241,27 @@ You may add more rows if needed.
   \multicolumn{3}{l}{\textbf{Dev Results}} \\
   \midrule
   \multicolumn{3}{l}{\textbf{LLM Prompting}} \\
-  Full model & XX.XX & XX.XX \\ 
-  Variant1 \textcolor{gray}{(e.g. ICL, $k$ = $...$)} & XX.XX & XX.XX \\
-  Variant2 \textcolor{gray}{(e.g. ICL, $k$ = $...$)} & XX.XX & XX.XX \\
-  Variant3 \textcolor{ForestGreen}{(e.g. ablating the explanation sentence in \autoref{tab:best_prompt})} & XX.XX & XX.XX \\
-  Variant4 \textcolor{Blue}{(e.g. ablating by doing ... in \autoref{tab:best_prompt})} & XX.XX & XX.XX \\
-  Variant & XX.XX & XX.XX \\[5pt]
-  \multicolumn{3}{l}{\textbf{T5 fine-tuned}} \\
-  Full model & XX.XX & XX.XX \\[5pt]
+  google/gemma-1.1-2b-it (ICL, $k$ = $3$) & 0.0000 & 0.3966 \\
+  Variant1 (ICL, $k$ = $0$) & 0.0000 & 0.1159 \\
+  Variant2 (ICL, $k$ = $1$) & 0.0000 & 0.2615 \\
+  Variant3 (\textcolor{ForestGreen}{ablating by removing ForestGreen part in \autoref{tab:best_prompt}}) & XX.XX & XX.XX \\
+  Variant4 (\textcolor{Blue}{ablating by removing Blue part in \autoref{tab:best_prompt}}) & XX.XX & XX.XX \\[5pt]
+  \multicolumn{3}{l}{\textbf{T5-small fine-tuned}} \\
+  T5-small & 0.0278 & 0.8049 \\[5pt]
   % Variant1 & XX.XX & XX.XX \\
   % Variant2 & XX.XX & XX.XX \\
   % Variant3 & XX.XX & XX.XX \\
-  \multicolumn{3}{l}{\textbf{T5 from scratch}} \\
-  Full model & XX.XX & XX.XX \\ 
-  % Variant1 & XX.XX & XX.XX \\
-  % Variant2 & XX.XX & XX.XX \\
+  \multicolumn{3}{l}{\textbf{T5-small from scratch}} \\
+  With augmentation strategy & 0.023 & 0.5777 \\
+  With learning curriculum strategy & 0.0064 & 0.3496 \\
+  With both strategies & 0.03 & 0.6339 \\
   % Variant3 & XX.XX & XX.XX \\
   \midrule
   \multicolumn{3}{l}{\textbf{Test Results}} \\
   \midrule
-  ICL & XX.XX & XX.XX \\ 
-  T5 fine-tuning & XX.XX & XX.XX \\
-  T5 from scratch & XX.XX & XX.XX \\
+  ICL & 0.0000 & 0.2671 \\
+  T5-small fine-tuning & 0.0000 & 0.7066 \\
+  T5-small from scratch & 0.0000 & 0.5238 \\
   \bottomrule
 \end{tabular}  
 \caption{Development and test results. \textcolor{gray}{Use this table to report quantitative results for both dev and test results, for all the three models.}}
