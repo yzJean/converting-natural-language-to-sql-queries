@@ -32,7 +32,7 @@ def compute_metrics(gt_path: str, model_path: str, gt_query_records: str = None,
     model_qs, model_records, model_error_msgs = load_queries_and_records(model_path, model_query_records)
 
     sql_em = compute_sql_exact_match(gt_qs, model_qs)
-    record_em = compute_record_exact_match(gt_records, model_records)
+    record_em = compute_record_exact_match(gt_records, model_records) # records queried from database
     record_f1 = compute_record_F1(gt_records, model_records)
 
     return sql_em, record_em, record_f1, model_error_msgs
@@ -73,7 +73,7 @@ def save_queries_and_records(sql_queries: List[str], sql_path: str, record_path:
             f.write(f'{query}\n')
 
     # Next compute and save records
-    records, error_msgs = compute_records(sql_queries)    
+    records, error_msgs = compute_records(sql_queries)
     with open(record_path, 'wb') as f:
         pickle.dump((records, error_msgs), f)
 
@@ -96,21 +96,29 @@ def compute_records(processed_qs: List[str]):
 
     pool = ThreadPoolExecutor(num_threads)
     futures = []
-    for i, query in enumerate(processed_qs):
-        futures.append(pool.submit(compute_record, i, query))
-        
+    for i, query in enumerate(processed_qs): # Submit all queries to be executed in parallel
+        futures.append(pool.submit(compute_record, i, query)) # Each query gets executed in a separate thread
+
     rec_dict = {}
     try:
+        # Wait for all queries to complete (with timeout)
         for x in tqdm(as_completed(futures, timeout=timeout_secs)):
             query_id, rec, error_msg = x.result()
             rec_dict[query_id] = (rec, error_msg)
+            '''
+            rec_dict = {
+                0: ([('AA', 'Flight101'), ('AA', 'Flight102')], ""),  # Success
+                1: ([], "SyntaxError: near 'FORM'"),                    # SQL Error
+                2: ([('UA', 'Flight201')], ""),                         # Success
+            '''
     except:
         for future in futures:
             if not future.done():
                 future.cancel()
-            
+
     recs = []
     error_msgs = []
+    # Ensure results match original query order
     for i in range(len(processed_qs)):
         if i in rec_dict:
             rec, error_msg = rec_dict[i]
@@ -119,10 +127,14 @@ def compute_records(processed_qs: List[str]):
         else:
             recs.append([])
             error_msgs.append("Query timed out")
-            
+
     return recs, error_msgs
 
 def compute_record(query_id, query):
+    # Check if query is empty or invalid
+    if not query or not query.strip():
+        return query_id, [], "Error: Empty or incomplete SQL query"
+
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
@@ -176,7 +188,7 @@ def compute_record_F1(gt_records: List[Any], model_records: List[Any]):
             precision = 1
         else:
             precision = len([rec for rec in model_set if rec in gt_set]) / precision_total
-    
+
         recall_total = len(gt_set)    
         if recall_total == 0:
             recall = 1
@@ -194,7 +206,7 @@ def set_random_seeds(seed_value=42):
     '''
     random.seed(seed_value)
     np.random.seed(seed_value)
-    
+
     torch.manual_seed(seed_value)
     torch.cuda.manual_seed(seed_value)
     torch.cuda.manual_seed_all(seed_value)
