@@ -105,6 +105,16 @@ def _validate_and_clean_sql(sql):
     '''
     sql = sql.strip()
 
+    # Ensure the SQL query is in a single line
+    sql = ' '.join(sql.splitlines())
+
+    # Remove excessive spaces around parentheses and operators
+    sql = re.sub(r'\s*([(),=<>])\s*', r'\1', sql)  # Remove spaces around (, ), =, <, >
+    sql = re.sub(r'\s+', ' ', sql)  # Replace multiple spaces with a single space
+
+    # Remove `%` symbols unless part of a valid LIKE clause
+    sql = re.sub(r'(?<!LIKE )%+', '', sql)
+
     # Remove trailing semicolons (not needed for sqlite3.execute)
     if sql.endswith(';'):
         sql = sql[:-1].strip()
@@ -125,9 +135,10 @@ def _validate_and_clean_sql(sql):
 
     for pattern in incomplete_patterns:
         if re.search(pattern, sql, re.IGNORECASE):
-            # Query appears incomplete - try to fix or mark as invalid
-            # For now, return empty string to indicate failure
-            return ""
+            # Query appears incomplete
+            # Instead of returning empty, return a placeholder that's more informative
+            print(f"Warning: Detected incomplete SQL query: {sql[:100]}...")
+            return "?"  # Explicit marker for incomplete queries
 
     # Check parentheses are balanced
     if sql.count('(') != sql.count(')'):

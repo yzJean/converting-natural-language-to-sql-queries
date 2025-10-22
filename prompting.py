@@ -15,7 +15,10 @@ DEVICE = torch.device('cuda') if torch.cuda.is_available() else torch.device('cp
 # Global variables
 TRAIN_X, TRAIN_Y, SCHEMA_TEXT = None, None, None
 
-MAX_NEW_TOKENS = 1024
+# Max tokens for SQL generation
+# Based on dataset analysis: max SQL length = 510 tokens, mean = 216 tokens
+# Setting to 512 provides adequate buffer while avoiding unnecessary generation
+MAX_NEW_TOKENS = 512
 
 ########## TASK 3: PROMPTING ##########
 def get_args():
@@ -61,74 +64,40 @@ def create_prompt(sentence, k, selection_strategy='keyword'):
     global TRAIN_X, TRAIN_Y, SCHEMA_TEXT
 
     # Use simplified schema to reduce prompt length and memory usage
-    db_schema = """DATABASE SCHEMA:
+    db_schema = "Key tables and relationships:\n"
+    db_schema += "* city: contains city_code, city_name, state_code, country_name, time_zone_code\n"
+    db_schema += "* airport: contains airport_code, airport_name\n"
+    db_schema += "* airport_service: connects airports and cities. Used to find flight origins and destinations.\n"
+    db_schema += "* flight: contains flight_id, from_airport, to_airport, airline_code, flight_days, departure_time, arrival_time, connections, stops, aircraft_code_sequence\n"
+    db_schema += "* days: contains days_code, day_name\n"
+    db_schema += "* date_day: contains year, month_number, day_number, day_name\n"
+    db_schema += "* flight_fare: contains flight_id, fare_id\n"
+    db_schema += "* fare: contains fare_id, from_airport, to_airport, fare_basis_code, fare_airline, one_direction_cost, round_trip_cost, round_trip_required, restriction_code\n"
+    db_schema += "* fare_basis: contains fare_basis_code, booking_class, class_type, premium, economy, discounted, night, season, basis_days\n"
+    db_schema += "* aircraft: contains aircraft_code, aircraft_description, manufacturer, basic_type, capacity, propulsion, wide_body, engines\n"
+    db_schema += "* state: contains state_code, state_name, country_name\n"
+    db_schema += "* flight_stop: contains flight_id, stop_number, stop_airport, arrival_time, departure_time, stop_days\n"
 
-Entities and Key Relationships:
-city(city_code, city_name, state_code, country_name, time_zone_code)
-→ A city can have one or more airports (airport_service.city_code).
 
-airport(airport_code, airport_name)
-→ Linked to airport_service.
-
-airport_service(airport_code, city_code)
-→ Connects airports and cities.
-→ Used to find flight origins and destinations.
-
-flight(flight_id, from_airport, to_airport, airline_code, flight_days, departure_time, arrival_time, connections, stops, aircraft_code_sequence)
-→ Connects airports.
-→ Related to cities through airport_service.
-
-days(days_code, day_name)
-→ Decodes flight.flight_days.
-
-date_day(year, month_number, day_number, day_name)
-→ Represents a calendar date; join via day_name.
-
-flight_fare(flight_id, fare_id)
-→ Bridge table linking flights and fares.
-
-fare(fare_id, from_airport, to_airport, fare_basis_code, fare_airline, one_direction_cost, round_trip_cost, round_trip_required, restriction_code)
-→ Represents ticket pricing between airports.
-
-fare_basis(fare_basis_code, booking_class, class_type, premium, economy, discounted, night, season, basis_days)
-→ Describes the fare code type.
-
-aircraft(aircraft_code, aircraft_description, manufacturer, basic_type, capacity, propulsion, wide_body, engines)
-→ Describes aircraft used by flights.
-
-state(state_code, state_name, country_name)
-→ Describes administrative regions.
-
-flight_stop(flight_id, stop_number, stop_airport, arrival_time, departure_time, stop_days)
-→ Intermediate stops on multi-leg flights.
-"""
-
-    instruction = f""" You are an expert text-to-SQL translator for a flight information database. Your goal is to convert a natural language query into a valid SQL query using the schema below.
-
-{db_schema}
-
-MANDATORY RULES (Strictly Enforced):
-1. NO MARKDOWN — never use ```sql or code blocks.
-2. ONLY OUTPUT THE SQL QUERY.
-3. Use implicit joins (FROM ... , ... WHERE) — no JOIN ... ON.
-4. Use SELECT DISTINCT for all queries unless explicitly counting.
-5. Time values are integers (e.g., BETWEEN 800 AND 1200, not '08:00').
-6. City names only exist in city.city_name.
-7. To connect flights and cities: flight.from_airport = airport_service_1.airport_code AND airport_service_1.city_code = city_1.city_code AND city_1.city_name = '<FROM_CITY>' flight.to_airport = airport_service_2.airport_code AND airport_service_2.city_code = city_2.city_code AND city_2.city_name = '<TO_CITY>'
-8. To link flight with date/day: flight.flight_days = days_1.days_code AND days_1.day_name = date_day_1.day_name
-9. To link fares: flight.flight_id = flight_fare_1.flight_id AND flight_fare_1.fare_id = fare_1.fare_id
-10. Always declare all tables used (e.g., include date_day date_day_1 if referencing it).
-11. No invalid fields (e.g., no airport.city_name, flight.fare_id, or fare_basis without join).
-12. Alias all repeated tables with suffixes (_1, _2, etc.).
-
-OUTPUT: Only the SQL query. No explanations.
-"""
-    # Build the prompt
-    prompt_parts = [instruction]
+    instruction = "You are an expert text-to-SQL translator for a flight information database. Your task is to convert a question in natural language into a valid SQL query using the schema below. You have to strictly follow the mandatory rules provided and generate accurate SQL queries.\n"
+    instruction += f"{db_schema}\n"
+    instruction += "MANDATORY RULES:\n"
+    instruction += "1. Output Format: The only output must be the single-line SQL query. Do not include any text, explanations, markdown formatting (like ```sql), or conversational filler.\n"
+    instruction += "2. Join Syntax: Use implicit joins (FROM table1, table2 WHERE table1.id = table2.id) instead of JOIN ... ON.\n"
+    instruction += "3. Selection: Use SELECT DISTINCT for all queries unless the question explicitly requires a count (COUNT).\n"
+    instruction += "4. Time Data: Represent time values as integers (e.g., '08:00' is represented as '800', '15:30' is represented as '1530').\n"
+    instruction += "5. Grouping: Avoid using GROUP BY unless explicitly required by the question (e.g., 'count per X').\n"
+    instruction += "6. Line Breaks: The entire SQL query must be written in a single line with no line breaks.\n"
+    instruction += "7. Wildcard: Avoid using the % symbol unless explicitly required for a LIKE clause.\n"
+    instruction += "8. City names exist only in city.city_name and should be in UPPERCASE within quotes (e.g., 'DENVER').\n"
+    instruction += "9. Aliasing: Alias all repeated table names (e.g., city, airport_service, airport) with suffixes (_1, _2, etc.).\n"
+    instruction += "10. Table Declaration: Declare all tables used in the FROM clause (required for implicit joins).\n"
+    instruction += "11. Invalid Fields: Avoid using fields that do not exist or are not properly joined (e.g., do not use airport.city_name or access fare_basis without a join to fare)."
+    instruction += "12. If you don't understand the question, just say 'I don't know how to formulate the answer to your question.' and then terminate the rest of the analysis.\n"
 
     # Add few-shot examples if k > 0
     if k > 0:
-        prompt_parts.append("Study the examples below.\nExamples:\n")
+        instruction += "\nYou can refer to the query logic shown in the examples below. If you don't think the examples are relevant, feel free to ignore them:\n"
 
         # Select k examples from training data using specified strategy
         if selection_strategy == 'random':
@@ -150,8 +119,6 @@ OUTPUT: Only the SQL query. No explanations.
             # This combines complexity, table overlap, pattern matching, and keyword similarity
             from sql_similarity import SQLSimilarityMatcher
             matcher = SQLSimilarityMatcher(TRAIN_X, TRAIN_Y)
-            # Use hybrid selection which combines all similarity strategies
-            # Since we don't have the true SQL for the test query, pass None
             example_indices = matcher.select_hybrid(sentence, None, k)
 
         else:
@@ -162,16 +129,16 @@ OUTPUT: Only the SQL query. No explanations.
         for i, idx in enumerate(example_indices, 1):
             nl_query = TRAIN_X[idx]
             sql_query = TRAIN_Y[idx]
-            prompt_parts.append(f"Example {i}:")
-            prompt_parts.append(f"Question: {nl_query}")
-            prompt_parts.append(f"SQL: {sql_query}\n")
+            instruction += f"Example {i}:\n"
+            instruction += f"* Question: {nl_query}\n"
+            instruction += f"* Answer: {sql_query}\n"
 
     # Add the current query
-    prompt_parts.append("\nNow convert this query:")
-    prompt_parts.append(f"Question: {sentence}")
-    prompt_parts.append("SQL:")
+    instruction += "Now, generate the SQL query for the following question:\n"
+    instruction += f"Question: {sentence}\n"
+    instruction += "Answer:"
 
-    return "\n".join(prompt_parts)
+    return instruction
 
 
 def exp_kshot(tokenizer, model, inputs, k, prompt_path=None, selection_strategy='keyword'):
@@ -205,8 +172,12 @@ def exp_kshot(tokenizer, model, inputs, k, prompt_path=None, selection_strategy=
             outputs = model.generate(
                 **input_ids,
                 max_new_tokens=MAX_NEW_TOKENS,
-                do_sample=False,
+                do_sample=False,  # Greedy decoding for deterministic output
                 pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+                num_beams=1,  # Greedy search (deterministic and faster)
+                # Note: No repetition_penalty or no_repeat_ngram_size
+                # SQL requires repeated keywords (SELECT, FROM, WHERE) and table names
             )
 
         # IMPORTANT: Only decode the newly generated tokens, not the entire sequence
@@ -228,7 +199,6 @@ def exp_kshot(tokenizer, model, inputs, k, prompt_path=None, selection_strategy=
     # Final cache clear
     torch.cuda.empty_cache()
 
-    # Save prompts to file if path provided
     if prompt_path:
         save_prompts(prompts, prompt_path)
         print(f"  Prompts saved to {prompt_path}")
@@ -347,6 +317,7 @@ def main():
     # Load database schema for prompts
     schema_path = 'data/flight_database.schema'
     SCHEMA_TEXT = read_schema(schema_path)
+    # print(f"Database schema loaded from {SCHEMA_TEXT}")
 
     print(f"Loaded {len(TRAIN_X)} training examples")
     print(f"Loaded {len(dev_x)} dev examples")
@@ -358,8 +329,7 @@ def main():
     print("Model initialized successfully!")
 
     # Run experiments on dev and test sets
-    # for eval_split in ["dev", "test"]:
-    for eval_split in ["dev"]:
+    for eval_split in ["dev", "test"]:
         print(f"\n{'='*60}")
         print(f"Running {shot}-shot experiment on {eval_split} set)")
         print(f"{'='*60}")
@@ -367,9 +337,9 @@ def main():
         eval_x, eval_y = (dev_x, dev_y) if eval_split == "dev" else (test_x, None)
 
         # Define paths for saving results
-        model_sql_path = os.path.join(f'results/gemma_{experiment_name}_{eval_split}.sql')
-        model_record_path = os.path.join(f'records/gemma_{experiment_name}_{eval_split}.pkl')
-        prompt_path = os.path.join(f'prompts/gemma_{experiment_name}_{eval_split}_prompts.txt')
+        model_sql_path = os.path.join(f'results/{model_name}_{experiment_name}_{eval_split}.sql')
+        model_record_path = os.path.join(f'records/{model_name}_{experiment_name}_{eval_split}.pkl')
+        prompt_path = os.path.join(f'prompts/{model_name}_{experiment_name}_{eval_split}_prompts.txt')
 
         # Generate SQL queries and save prompts
         raw_outputs, extracted_queries = exp_kshot(tokenizer, model, eval_x, shot, prompt_path, selection_strategy)
@@ -396,7 +366,7 @@ def main():
             print(f"  Record F1: {record_f1:.4f}")
             print(f"  Error rate: {error_rate*100:.2f}% of queries had SQL errors")
 
-            log_path = f"results/gemma_{experiment_name}_{eval_split}_log.txt"
+            log_path = f"results/{model_name}_{experiment_name}_{eval_split}_log.txt"
             save_logs(log_path, sql_em, record_em, record_f1, model_error_msgs)
             print(f"  Logs saved to {log_path}")
         else:
